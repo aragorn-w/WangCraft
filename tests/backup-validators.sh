@@ -1,8 +1,9 @@
 #!/bin/bash
-# Tests the archive-listing checks of minecraft/backup-guard.sh and
-# minecraft/restore.sh: the awk programs are taken from the scripts
-# themselves and run on listings of crafted archives, made with the same tar
-# options the scripts use. Needs GNU tar, awk and python3; no Docker, no root.
+# Tests the archive checks of minecraft/backup-guard.sh and minecraft/restore.sh,
+# and minecraft/pre-backup-check.sh: the listing awk programs and pipelines
+# are taken from the scripts themselves and run on crafted archives (made
+# with the same tar options), and the check runs on a copy with its token
+# path changed. Needs GNU tar, zstd, awk, sed and python3; no Docker, no root.
 set -u
 export LC_ALL=C
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -135,6 +136,60 @@ check backslash-name "ok 4" "4 6"
 check leading-space bad refused
 check empty-level bad refused
 check no-level bad refused
+
+# The listing pipelines themselves (the guard's zstd | tar, restore's
+# tar -I zstd), as the scripts write them, on a compressed archive with 4 MiB
+# of zeros after the end-of-archive marker (tar stops reading there), with
+# SIGPIPE ignored: the decompressor must not fail on a closed pipe, and both
+# must list the archive.
+python3 -I - "$tmp/padded.tar" <<'EOF' || exit 1
+import io, sys, tarfile
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
+    ti = tarfile.TarInfo("./world/level.dat"); ti.size = 5; t.addfile(ti, io.BytesIO(b"data\n"))
+open(sys.argv[1], "wb").write(buf.getvalue()[:1024] + bytes(4 * 1024 * 1024))
+EOF
+zstd -q -f "$tmp/padded.tar" -o "$tmp/padded.tar.zst" || exit 1
+guard_line=$(grep -m 1 -E '^ *listing=\$\(zstd -dc' "$here/minecraft/backup-guard.sh")
+restore_line=$(grep -m 1 -E '^listing=\$\(mc tar -I zstd' "$here/minecraft/restore.sh")
+restore_line=${restore_line% ||}
+if [[ -z $guard_line || -z $restore_line ]]; then
+    echo "FAIL pipelines: could not find the listing lines in the scripts"; ((fail++))
+else
+    got=$(
+        trap '' PIPE
+        a=$tmp/padded.tar.zst archive=$tmp/padded.tar.zst
+        mc() { "$@"; }
+        eval "$guard_line"
+        read -r zrc trc <<<"${listing##*$'\n'}"
+        g_listed=$(grep -c '\./world/level\.dat' <<<"${listing%$'\n'*}")
+        eval "$restore_line"; rrc=$?
+        r_listed=$(grep -c '\./world/level\.dat' <<<"$listing")
+        echo "$zrc $trc $g_listed $rrc $r_listed"
+    )
+    if [[ $got == "0 0 1 0 1" ]]; then
+        echo "ok   pipelines: guard zstd|tar and restore tar -I zstd list a padded archive with SIGPIPE ignored"; ((pass++))
+    else
+        echo "FAIL pipelines: zstd tar listed / restore-rc listed = '$got' (want '0 0 1 0 1')"; ((fail++))
+    fi
+fi
+
+# pre-backup-check.sh, with its token in a scratch file: a token written by
+# its parent passes; none, or another process's, stops the capture.
+sed "s|/tmp/backup-guard.pre-ran|$tmp/token|" "$here/minecraft/pre-backup-check.sh" >"$tmp/pre-backup-check" || exit 1
+chmod +x "$tmp/pre-backup-check"
+got=$(bash -c '
+    t=$1/token check=$1/pre-backup-check
+    printf "%s\n" $$ >"$t"; "$check" 2>/dev/null; a=$?
+    "$check" 2>/dev/null; b=$?
+    echo 1 >"$t"; "$check" 2>/dev/null; c=$?
+    [ -e "$t" ] && d=left || d=gone
+    echo "$a $b $c $d"' _ "$tmp")
+if [[ $got == "0 1 1 gone" ]]; then
+    echo "ok   pre-backup-check: own token passes, none or a foreign one stops, the token is deleted"; ((pass++))
+else
+    echo "FAIL pre-backup-check: got '$got' (want '0 1 1 gone')"; ((fail++))
+fi
 
 echo "$pass passed, $fail failed"
 ((fail == 0))

@@ -3,7 +3,8 @@
 A Minecraft Java Edition server for the owner (their Java profile is
 `MC_OWNER` in `~/minecraft/.env`) and up to about 14 friends. Set up
 2026-12-11. Kept in the WangCraft repository (`minecraft/`: this README,
-`compose.yaml`, `backup-guard.sh`, `update.sh`, `restore.sh`;
+`compose.yaml`, `backup-guard.sh`, `pre-backup-check.sh`, `update.sh`,
+`restore.sh`;
 `~/minecraft` links to it); everything stateful lives in
 `/mnt/fast/minecraft/`, and host-only values in `~/minecraft/.env`
 (`env.example`).
@@ -73,7 +74,8 @@ described under "Updates" (rollback).
 All four run as the system user `minecraft` (its uid and gid from `~/minecraft/.env`,
 which is not in the repository and also holds `HOST_GID`, the admin user's group), with no capabilities,
 `no-new-privileges` and a read-only root filesystem. The backup container also
-gets the admin user's group so it can read `backup-guard.sh` (owned by the checkout's user);
+gets the admin user's group so it can read `backup-guard.sh` and
+`pre-backup-check.sh` (owned by the checkout's user);
 its other mounts belong to `minecraft`, so that grants nothing else. The game
 server is limited to 8 CPUs and 12 GiB; it uses no GPU, so it runs alongside
 the LLM, ComfyUI and research jobs.
@@ -111,9 +113,14 @@ on an empty directory. Docker waits for the mount at boot
 `../host/docker.service.minecraft-volume.conf`: `Wants=`/`After=`, so a
 failed mount does not keep Docker or the other containers down).
 
-`backup-guard.sh` is bind-mounted as a single file, which pins the file that
-existed when the container started; after changing it, `mc-stack up -d
---force-recreate --no-deps backup` (the weekly update does this anyway).
+`backup-guard.sh` and `pre-backup-check.sh` are bind-mounted as single
+files, which pins the file that existed when the container started if a
+change replaces it (a new inode); a change written in place reaches the
+running container at once, so never edit either while a backup runs
+(`docker logs --tail 3 minecraft-backup` says "waiting" or "sleeping").
+After a change, and after any change to `compose.yaml`, `mc-stack up -d
+--force-recreate --no-deps backup` (the weekly update does this anyway);
+`mc-stack start` or `restart` would reuse the container's old settings.
 
 ## Why it is built this way
 
@@ -200,21 +207,27 @@ age. `backup-guard.sh` runs in the container before each backup
   `ln -T` never replaces an existing name or puts the link inside a folder of
   that name, so pick another suffix if that name is taken),
   then remove the hold:
-  `sudo rm /mnt/fast/minecraft/vol/backups/.retention-hold`. mc-backup's own lock (`.mc-backup-lock`) covers
+  `sudo rm /mnt/fast/minecraft/vol/backups/.retention-hold`. If the hold
+  says the capture state is not in the format this guard writes (one left by
+  an older guard), check that every archive named in `.capture-state` is
+  still there unchanged (no capture finished after it), then remove
+  `.capture-state` too, or the next run makes the same hold. mc-backup's own lock (`.mc-backup-lock`) covers
   the capture, both runs included, but not the `save-on` mc-backup sends
   before taking it, nor its count prune after releasing it. So never start a
   second mc-backup run (`docker exec minecraft-backup backup now`, or a
   one-shot container) beside the container's loop: it could turn saving back
   on in the middle of a capture, or count an unfinished archive when pruning.
-  For a backup now, restart the container instead
-  (`mc-stack restart backup`): it backs up on startup, after
-  `INITIAL_DELAY`.
+  For a backup now, recreate the container instead
+  (`mc-stack up -d --force-recreate --no-deps backup`): it backs up on
+  startup, after `INITIAL_DELAY`.
   Two more cases the guard refuses, because mc-backup would go around it: an
   archive whose name starts with a dot (mc-backup's prune counts it, the
   guard's globs do not), and a capture that skipped the guard's first run (mc-backup does that, and
   skips its lock, while `/data/.paused` exists: the server image's autopause,
-  off here), which `PRE_BACKUP_SCRIPT` in `compose.yaml` stops: it lets a
-  capture go ahead only if the guard's first run passed in that same capture.
+  off here), which `pre-backup-check.sh` stops (mc-backup's
+  `PRE_BACKUP_SCRIPT_FILE`; a file, because mc-backup would run an inline
+  `PRE_BACKUP_SCRIPT` from `/tmp`, which is noexec here): it lets a capture go
+  ahead only if the guard's first run passed in that same capture.
   Also refused: names holding a newline; anything in `backups/` that is not
   a regular file (or a second hard link on one of the guard's own files); and
   a capture while any archive is stamped less than two hours before now
@@ -246,9 +259,10 @@ age. `backup-guard.sh` runs in the container before each backup
   512-byte blocks, at most 1 MiB: tar stops at the marker, so data after it
   would be left out of a restore unseen). It is
   quarantined only after failing twice for the same reason. A pass writes the
-  validator's generation (`check10`) and the archive's device, inode, size,
-  mtime and ctime (nanoseconds) to `<archive>.ok`, so any later change, and
-  any stricter validator, has it validated again.
+  validator's generation (`check11`) and the archive's inode, size, mtime
+  and ctime (nanoseconds; not the device number, which a reboot can change
+  for a loop-mounted volume) to `<archive>.ok`, so any later change, and any
+  stricter validator, has it validated again.
 - Copying a backup off the volume: hold mc-backup's lock while reading, so a
   backup (and its space step) cannot run meanwhile:
   `sudo -u minecraft flock /mnt/fast/minecraft/vol/backups/.mc-backup-lock cp /mnt/fast/minecraft/vol/backups/<archive> <somewhere minecraft can write>`.

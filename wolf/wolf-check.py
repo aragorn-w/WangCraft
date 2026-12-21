@@ -83,7 +83,9 @@ def config_problems(cfg):
         for key in ("run_uid", "run_gid"):
             value = settings.get(key, 1000)  # Wolf's default
             if type(value) is not int or value <= 0:
-                out.append(f"paired client {client.get('app_state_folder')!r}: {key} must be a non-root id, not {value!r}")
+                out.append(
+                    f"paired client {client.get('app_state_folder')!r}: {key} must be a non-root id, not {value!r}"
+                )
     for profile in cfg.get("profiles", []):
         if not safe_part(str(profile.get("id", ""))):
             out.append(f"profile id {profile.get('id')!r} is not a safe folder name")
@@ -96,13 +98,19 @@ def config_problems(cfg):
             runner = app.get("runner", {})
             kind = runner.get("type")
             if kind not in RUNNER_TYPES:
-                out.append(f"{name}: runner type {kind!r} is not one of {sorted(RUNNER_TYPES)}")
+                out.append(
+                    f"{name}: runner type {kind!r} is not one of {sorted(RUNNER_TYPES)}"
+                )
             elif kind == "process" and runner.get("run_cmd") not in PROCESS_COMMANDS:
-                out.append(f"{name}: process runners run inside Wolf; only the test pattern's command is allowed")
+                out.append(
+                    f"{name}: process runners run inside Wolf; only the test pattern's command is allowed"
+                )
     for profile_id, app, runner in docker_apps(cfg):
         name = f"{profile_id}/{app.get('title')}"
         if runner.get("image") != APP_IMAGE:
-            out.append(f"{name}: runner image must be {APP_IMAGE} (built here), not {runner.get('image')!r}")
+            out.append(
+                f"{name}: runner image must be {APP_IMAGE} (built here), not {runner.get('image')!r}"
+            )
         try:
             base = json.loads(runner.get("base_create_json") or "{}")
         except json.JSONDecodeError as err:
@@ -123,11 +131,15 @@ def config_problems(cfg):
             out.append(f"{name}: HostConfig has {key!r}, which is not allowed")
         for key, want in REQUIRED_HOST.items():
             if host.get(key) != want:
-                out.append(f"{name}: HostConfig {key} must be {want!r}, not {host.get(key)!r}")
+                out.append(
+                    f"{name}: HostConfig {key} must be {want!r}, not {host.get(key)!r}"
+                )
         for key, ceiling in CEILINGS.items():
             value = host.get(key)
             if type(value) is not int or not 0 < value <= ceiling:
-                out.append(f"{name}: HostConfig {key} must be an integer in 1..{ceiling}, not {value!r}")
+                out.append(
+                    f"{name}: HostConfig {key} must be an integer in 1..{ceiling}, not {value!r}"
+                )
         if host.get("MemorySwap") != host.get("Memory"):
             out.append(f"{name}: HostConfig MemorySwap must equal Memory (no swap)")
         for key in ("mounts", "devices", "ports"):
@@ -151,7 +163,9 @@ def config_problems(cfg):
 
 
 def safe_part(part):
-    return bool(part) and part not in (".", "..") and "/" not in part and "\0" not in part
+    return (
+        bool(part) and part not in (".", "..") and "/" not in part and "\0" not in part
+    )
 
 
 def game_folders(cfg, data):
@@ -162,7 +176,9 @@ def game_folders(cfg, data):
         state = client.get("app_state_folder", "")
         for title in titles:
             if not (safe_part(state) and safe_part(title)):
-                raise ValueError(f"unsafe folder name in the config: {state!r} / {title!r}")
+                raise ValueError(
+                    f"unsafe folder name in the config: {state!r} / {title!r}"
+                )
             yield [os.path.join(data, state), os.path.join(data, state, title)]
     lobbies = os.path.join(data, "profile_data")
     if os.path.lexists(lobbies):
@@ -196,7 +212,9 @@ def folder_problems(cfg, data):
             except FileNotFoundError:
                 break  # Wolf creates it, root's, at the first launch
             if why:
-                out.append(f"{path} {why} (a game could swap its udev folder for a symlink: README.md)")
+                out.append(
+                    f"{path} {why} (a game could swap its udev folder for a symlink: README.md)"
+                )
                 break
         else:
             # Wolf writes into udev/ (as root) when a controller is plugged in,
@@ -209,7 +227,10 @@ def folder_problems(cfg, data):
 
             def walk_error(err):
                 raise err
-            for root, dirs, files in os.walk(udev, followlinks=False, onerror=walk_error):
+
+            for root, dirs, files in os.walk(
+                udev, followlinks=False, onerror=walk_error
+            ):
                 for name in dirs + files:
                     path = os.path.join(root, name)
                     st = os.lstat(path)
@@ -217,22 +238,40 @@ def folder_problems(cfg, data):
                     if st.st_uid != 0:
                         bad = "is not root's"
                     elif stat.S_ISDIR(st.st_mode):
-                        bad = "is a folder others can write" if st.st_mode & 0o022 else None
+                        bad = (
+                            "is a folder others can write"
+                            if st.st_mode & 0o022
+                            else None
+                        )
                     elif not stat.S_ISREG(st.st_mode):
                         bad = "is not a regular file (a symlink?)"
                     elif st.st_mode & 0o022 and path != os.path.join(udev, "control"):
                         bad = "is a file others can write"
                     if bad:
-                        out.append(f"{path} {bad} (stale udev state: delete {udev} as root)")
+                        out.append(
+                            f"{path} {bad} (stale udev state: delete {udev} as root)"
+                        )
     return out
 
 
 WOLF_TCP = {47984, 47989, 48010}
 WOLF_UDP = {47999, 48100, 48200}
 BRIDGE = "br-wolf-apps"
-BRIDGE_DROPPED = {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-                  "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
-                  "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"}
+BRIDGE_DROPPED = {
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/3",
+}
 
 
 def as_set(right):
@@ -296,12 +335,19 @@ def accept_kind(matches):
     for key, op, vals in matches:
         if key in ("meta iif", "meta iifname") and op == "==" and vals == {"lo"}:
             return "loopback"
-        if key == "ct state" and op in ("==", "in") and vals and vals <= {"established", "related"}:
+        if (
+            key == "ct state"
+            and op in ("==", "in")
+            and vals
+            and vals <= {"established", "related"}
+        ):
             return "replies"
     for key, op, vals in matches:
-        if op == "==" and ((key == "ip protocol" and vals == {"icmp"})
-                           or (key == "ip6 nexthdr" and vals == {"ipv6-icmp"})
-                           or (key == "meta l4proto" and vals and vals <= {"icmp", "ipv6-icmp"})):
+        if op == "==" and (
+            (key == "ip protocol" and vals == {"icmp"})
+            or (key == "ip6 nexthdr" and vals == {"ipv6-icmp"})
+            or (key == "meta l4proto" and vals and vals <= {"icmp", "ipv6-icmp"})
+        ):
             return "icmp"
         if key == "meta iifname" and op == "==" and vals == {"tailscale0"}:
             return "tailnet"
@@ -326,19 +372,37 @@ def disjoint_from_wolf(matches):
         # Only plain interface names prove it: a wildcard ("tailscale*") may
         # match tailscale0, and an interface index cannot be compared with a
         # name.
-        if key in ("meta iifname", "meta iif") and op == "==" and "tailscale0" not in vals \
-                and all(isinstance(v, str) and "*" not in v for v in vals):
+        if (
+            key in ("meta iifname", "meta iif")
+            and op == "=="
+            and "tailscale0" not in vals
+            and all(isinstance(v, str) and "*" not in v for v in vals)
+        ):
             return True
         if key == "ct state" and op in ("==", "in") and vals <= {"invalid"}:
             return True
-        if key.startswith("ip6 ") or (key == "meta nfproto" and op == "==" and vals == {"ipv6"}):
+        if key.startswith("ip6 ") or (
+            key == "meta nfproto" and op == "==" and vals == {"ipv6"}
+        ):
             return True
-        if key == "ip saddr" and op == "==" and all(
-                not ipaddress.ip_network(str(v), strict=False).overlaps(tailnet) for v in vals):
+        if (
+            key == "ip saddr"
+            and op == "=="
+            and all(
+                not ipaddress.ip_network(str(v), strict=False).overlaps(tailnet)
+                for v in vals
+            )
+        ):
             return True
-        if op == "==" and all(type(v) is int for v in vals) and (
-                (key == "tcp dport" and not vals & WOLF_TCP) or (key == "udp dport" and not vals & WOLF_UDP)
-                or (key == "th dport" and not vals & (WOLF_TCP | WOLF_UDP))):
+        if (
+            op == "=="
+            and all(type(v) is int for v in vals)
+            and (
+                (key == "tcp dport" and not vals & WOLF_TCP)
+                or (key == "udp dport" and not vals & WOLF_UDP)
+                or (key == "th dport" and not vals & (WOLF_TCP | WOLF_UDP))
+            )
+        ):
             return True
     return False
 
@@ -355,47 +419,84 @@ def firewall_problems(doc, uplink):
     # Another base chain on the same hook would also judge every packet, and
     # this check does not follow it.
     for name, chain in chains.items():
-        if chain.get("hook") in ("input", "forward") and name not in ("input", "forward"):
-            out.append(f"table inet filter has another {chain['hook']} base chain, {name!r}, which this check cannot follow")
+        if chain.get("hook") in ("input", "forward") and name not in (
+            "input",
+            "forward",
+        ):
+            out.append(
+                f"table inet filter has another {chain['hook']} base chain, {name!r}, which this check cannot follow"
+            )
     if inp.get("hook") != "input" or inp.get("policy") != "drop":
         out.append("table inet filter has no input chain with policy drop")
     if fwd.get("hook") != "forward":
         out.append("table inet filter has no forward chain")
     bridge_drop_at = None
-    tailnet_from = [("meta iifname", "==", {"tailscale0"}), ("ip saddr", "==", {"100.64.0.0/10"})]
-    wolf_accepts = [tailnet_from + [(f"{proto} dport", "==", ports)] for proto, ports in (("tcp", WOLF_TCP), ("udp", WOLF_UDP))]
+    tailnet_from = [
+        ("meta iifname", "==", {"tailscale0"}),
+        ("ip saddr", "==", {"100.64.0.0/10"}),
+    ]
+    wolf_accepts = [
+        tailnet_from + [(f"{proto} dport", "==", ports)]
+        for proto, ports in (("tcp", WOLF_TCP), ("udp", WOLF_UDP))
+    ]
     seen_wolf_accepts = set()  # which of the two (tcp, udp) were accepted so far
     last = len(rules.get("input", [])) - 1
     for n, (matches, verdict, other) in enumerate(rules.get("input", [])):
-        if verdict == "drop" and matches == [("meta iifname", "==", {BRIDGE})] and not other:
+        if (
+            verdict == "drop"
+            and matches == [("meta iifname", "==", {BRIDGE})]
+            and not other
+        ):
             bridge_drop_at = n if bridge_drop_at is None else bridge_drop_at
         if verdict in FLOW or set(other) - HARMLESS:
             what = verdict if verdict in FLOW else sorted(set(other) - HARMLESS)
             out.append(f"input rule {n + 1} has {what}, which this check cannot follow")
         if verdict == "accept" and not other and matches in wolf_accepts:
             seen_wolf_accepts.add(wolf_accepts.index(matches))
-        elif verdict in ("drop", "reject") and len(seen_wolf_accepts) < 2 and n < last and not disjoint_from_wolf(matches):
-            out.append(f"input rule {n + 1} ({verdict}) may drop Wolf's tailnet traffic before it is accepted")
+        elif (
+            verdict in ("drop", "reject")
+            and len(seen_wolf_accepts) < 2
+            and n < last
+            and not disjoint_from_wolf(matches)
+        ):
+            out.append(
+                f"input rule {n + 1} ({verdict}) may drop Wolf's tailnet traffic before it is accepted"
+            )
         if verdict != "accept":
             continue
         kind = accept_kind(matches)
         if kind is None:
-            out.append(f"input rule {n + 1} accepts traffic that could reach Wolf's ports from outside the tailnet")
+            out.append(
+                f"input rule {n + 1} accepts traffic that could reach Wolf's ports from outside the tailnet"
+            )
         elif bridge_drop_at is None and kind not in ("loopback", "replies"):
             out.append(f"input rule {n + 1} ({kind}) accepts before the {BRIDGE} drop")
     if bridge_drop_at is None:
         out.append(f"input has no rule dropping everything from {BRIDGE}")
     for proto, ports in (("tcp", WOLF_TCP), ("udp", WOLF_UDP)):
         want = tailnet_from + [(f"{proto} dport", "==", ports)]
-        if not any(v == "accept" and m == want and not o for m, v, o in rules.get("input", [])):
-            out.append(f"input has no rule accepting Wolf's {proto} ports from the tailnet")
+        if not any(
+            v == "accept" and m == want and not o for m, v, o in rules.get("input", [])
+        ):
+            out.append(
+                f"input has no rule accepting Wolf's {proto} ports from the tailnet"
+            )
     found = {"uplink": False, "private": False, "ipv6": False}
     for n, (matches, verdict, other) in enumerate(rules.get("forward", [])):
         if set(other) - HARMLESS:
-            out.append(f"forward rule {n + 1} has {sorted(set(other) - HARMLESS)}, which this check cannot follow")
+            out.append(
+                f"forward rule {n + 1} has {sorted(set(other) - HARMLESS)}, which this check cannot follow"
+            )
         if verdict in ("accept",) + FLOW and not all(found.values()):
-            out.append(f"forward rule {n + 1} ({verdict}) comes before all of {BRIDGE}'s drops")
-        if verdict != "drop" or other or not has(matches, "meta iifname", "==", {BRIDGE}) or len(matches) != 2:
+            out.append(
+                f"forward rule {n + 1} ({verdict}) comes before all of {BRIDGE}'s drops"
+            )
+        if (
+            verdict != "drop"
+            or other
+            or not has(matches, "meta iifname", "==", {BRIDGE})
+            or len(matches) != 2
+        ):
             continue
         cond = [m for m in matches if m[0] != "meta iifname"][0]
         if cond == ("meta oifname", "!=", {uplink}):

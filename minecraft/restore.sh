@@ -12,7 +12,7 @@
 #      maintenance lock (~/.local/state/minecraft/maintenance.lock), or if the
 #      running state of the server or the backup container cannot be read;
 #   2. stop the backup container (the only writer of the backup directory);
-#   3. record the archive's signature (device, inode, size, mtime, ctime),
+#   3. record the archive's signature (inode, size, mtime, ctime),
 #      check the archive as backup-guard.sh does (`zstd -t` over the whole
 #      stream; a full `tar -tvR` listing without error or "lone zero block"
 #      warning, ending "block N: ** Block of NULs **" (a stream cut at a member
@@ -74,7 +74,7 @@ flock -n 9 || die "an update (update.sh) is running; try again when it has finis
 
 # (sudo may reset the locale: set it again on the other side.)
 mc() { sudo -u minecraft -- env LC_ALL=C "$@"; }
-signature() { mc stat -c '%d %i %s %.9Y %.9Z' -- "$1"; }
+signature() { mc stat -c '%i %s %.9Y %.9Z' -- "$1"; }  # backup-guard.sh's format
 # A usable world: a real folder (not a symlink) the minecraft user can list,
 # enter and write, holding a non-empty regular level.dat (not a symlink) it
 # can read (tar as minecraft makes minecraft the owner, so a mode that let it
@@ -86,7 +86,7 @@ world_ok() {
 }
 # backup-guard.sh's validator generation (its "validator="): an <archive>.ok
 # from another generation was not checked by the current rules.
-validator=check10
+validator=check11
 # As backup-guard.sh's list_opts: numeric owners, spaces in names escaped.
 list_opts=(--numeric-owner --quoting-style=escape "--quote-chars= ")
 # One of the guard's own files: absent, or a regular single-link file.
@@ -192,7 +192,7 @@ confirm_stopped minecraft-backup
 ! mc test -e "$backups/.retention-hold" && ! mc test -L "$backups/.retention-hold" ||
     die "$backups/.retention-hold exists: backups are on hold until a person has checked the archives (README.md); nothing changed"
 ! mc test -e "$backups/.capture-state" && ! mc test -L "$backups/.capture-state" ||
-    die "a capture was never confirmed ($backups/.capture-state): start the backup container (mc-stack start backup) so its guard settles it, then try again; nothing changed"
+    die "a capture was never confirmed ($backups/.capture-state): let the backup container run (mc-stack up -d backup) so its guard settles it, then try again; nothing changed"
 plain_or_absent "$archive.ok" ||
     die "$archive.ok is not a regular single-link file; nothing changed"
 ok_sig=$(mc cat -- "$archive.ok" 2>/dev/null) ||
@@ -311,10 +311,10 @@ read -r end_block world_bytes <<<"$summary"
 # As backup-guard.sh: only zeros from the end-of-archive position on, at
 # least 1 KiB and at most 1 MiB (cat drains what head leaves, so the pipeline
 # status is real).
-mc zstd -dc -- "$archive" | tail -c +$((end_block * 512 + 1)) | { head -c 1048577 >"$tmp/end" && cat >/dev/null; } ||
+mc zstd -dc -- "$archive" | tail -c +$((end_block * 512 + 1)) | { head -c 1048577 >"$tmp/end" && cat >/dev/null; } || # cat drains what head leaves
     die "decompressing the archive failed; nothing changed"
 end_len=$(wc -c <"$tmp/end") || die "cannot measure the archive's end blocks; nothing changed"
-end_nonzero=$(tr -d '\000' <"$tmp/end" | wc -c) || die "cannot read the archive's end blocks; nothing changed"
+end_nonzero=$(tr -d '\000' <"$tmp/end" | wc -c) || die "cannot count the nonzero bytes in the archive's end blocks; nothing changed"
 ((end_len >= 1024 && end_len <= 1048576 && end_nonzero == 0)) ||
     die "the archive does not end in zeros alone from its end-of-archive position (truncated, or data after the end); nothing changed"
 [[ "$(signature "$archive")" == "$checked_sig" ]] || die "the archive changed while it was being checked; nothing changed"

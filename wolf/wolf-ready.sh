@@ -20,7 +20,7 @@ until [ -e "$started" ] \
 done
 
 logs=$(docker logs wolf 2>&1) || { say "WARNING: cannot read Wolf's log to check its encoders" >&2; exit 0; }
-encoder() { grep -oE "Using $1 encoder: [A-Za-z0-9_]+" <<<"$logs" | tail -n 1 | awk '{ print $4 }'; }
+encoder() { grep -oE "Using $1 encoder: [A-Za-z0-9_]+" <<<"$logs" | tail -n 1 | awk '{ print $4 }'; } # awk reads all of tail's output
 h264=$(encoder h264)
 h265=$(encoder h265)
 say "Wolf is up; encoders: h264=${h264:-not reported} h265=${h265:-not reported}"

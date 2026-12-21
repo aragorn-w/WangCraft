@@ -224,7 +224,12 @@ main() {
     done
     log "GPU $WOLF_GPU_UUID at $pci: $WOLF_NVIDIA_DEVICE (NVENC also $WOLF_NVENC_DEVICE) $WOLF_CARD $WOLF_RENDER_NODE"
 
-    WOLF_IMAGE=$(dt 30 compose -p wolf -f "$COMPOSE" config --images | head -n 1)
+    # All of compose's output is read before it is cut: with a reader that
+    # stops early (head), docker compose exits 255 when its next write meets
+    # the closed pipe, and under pipefail that ended the start with no word
+    # (seen 2026-12-20). Nowhere here does a pipe end in such a reader.
+    images=$(dt 30 compose -p wolf -f "$COMPOSE" config --images) || die "cannot read the images in $COMPOSE"
+    WOLF_IMAGE=${images%%$'\n'*}
     [ -n "$WOLF_IMAGE" ] || die "no Wolf image in $COMPOSE"
 
     stop_point
@@ -257,7 +262,7 @@ main() {
             -f "$HERE/nvidia-driver.Dockerfile" "$CONTEXT" >/dev/null
         # An interrupted fill can leave a helper container pinning the volume.
         stale=$(dt 30 ps -aq --filter label=wangcraft.wolf=helper) || die "cannot list containers"
-        [ -z "$stale" ] || dt 60 rm -f $stale >/dev/null
+        [ -z "$stale" ] || dt 60 rm -f -v $stale >/dev/null
         if [ -n "$vols" ]; then
             dt 60 volume rm "$VOLUME" >/dev/null \
                 || die "cannot remove the old driver volume (is a container still using it? docker ps -a --filter volume=$VOLUME)"
@@ -327,7 +332,8 @@ main() {
     # only, and the apps' bridge confined, rules in an order that works.
     fw=$(timeout 10 sudo -n nft -j list table inet filter) \
         || die "cannot read the loaded firewall (sudo -n nft -j list table inet filter)"
-    uplink=$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    routes=$(ip -4 route show default) || die "cannot read the default route"
+    uplink=$(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }' <<<"$routes")
     [ -n "$uplink" ] || die "no default route: cannot tell the uplink the apps' bridge may use"
     python3 -I "$HERE/wolf-check.py" firewall /dev/stdin "$uplink" <<<"$fw" \
         || die "the loaded firewall does not confine Wolf (above): sudo nft -f /etc/nftables.conf"

@@ -24,6 +24,7 @@ Minecraft on a home Linux server, in two parts:
 | `host/` | Copies of the root-level files both rely on (firewall rules, a Docker drop-in, the volume's fstab line, Wolf's udev rules). |
 | `install.sh` | Links `~/minecraft`, `~/wolf` and the units to this checkout. |
 | `tests/wolf.sh` | Tests of Wolf's supervisor and cleanup scripts and its config check, with stand-ins for Docker (touches nothing real). |
+| `tests/backup-validators.sh` | Tests of the Minecraft backup guard's and restore's archive checks and of `pre-backup-check.sh`, on crafted archives. |
 | `THIRD_PARTY_NOTICES.md` | The MIT notices for the Games on Whales material some files contain. |
 
 ## Host-only files

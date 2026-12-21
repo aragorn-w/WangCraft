@@ -219,9 +219,9 @@ services:
     depends_on:
       - minecraft
     user: "${MC_UID:?set MC_UID in ~/minecraft/.env}:${MC_GID:?set MC_GID in ~/minecraft/.env}"
-    # ./backup-guard.sh belongs to the user whose checkout this is (group
-    # HOST_GID); the extra group lets this container read and run it even when
-    # the checkout's mode is 0750.
+    # ./backup-guard.sh and ./pre-backup-check.sh belong to the user whose
+    # checkout this is (group HOST_GID); the extra group lets this container
+    # read and run them even when the checkout's mode is 0750.
     # Its other mounts are owned by minecraft, so the group grants nothing else.
     group_add:
       - "${HOST_GID:?set HOST_GID in ~/minecraft/.env}"
@@ -260,23 +260,12 @@ services:
       POST_BACKUP_SCRIPT_FILE: /usr/local/bin/backup-guard
       # When /data/.paused exists (the server image's autopause, not enabled
       # here), mc-backup skips the guard's first run and its own lock and
-      # writes an archive anyway, every time the container starts. This runs
-      # right before every capture, paused or not (mc-backup writes it to
-      # /tmp/pre-backup; the loop runs under set -e, so exit 1 ends it before
-      # an archive is written), and lets it go ahead only if the guard's first
-      # run passed in this same capture: that run leaves a token in /tmp
-      # naming the loop's pid, which this deletes. ($$ is compose's escape
-      # for a literal $.)
-      PRE_BACKUP_SCRIPT: |
-        token=$$(cat /tmp/backup-guard.pre-ran 2>/dev/null) || token=
-        if ! rm -f /tmp/backup-guard.pre-ran || [ -e /tmp/backup-guard.pre-ran ]; then
-          echo "backup-guard: could not delete the token /tmp/backup-guard.pre-ran; no backup" >&2
-          exit 1
-        fi
-        if [ -z "$$token" ] || [ "$$token" != "$$PPID" ]; then
-          echo "backup-guard: the guard's first run did not pass in this capture (paused server?); no backup" >&2
-          exit 1
-        fi
+      # writes an archive anyway, every time the container starts.
+      # ./pre-backup-check.sh runs right before every capture, paused or not,
+      # and lets it go ahead only if the guard's first run passed in this same
+      # capture (its header says how). A file, not PRE_BACKUP_SCRIPT, which
+      # mc-backup would write to /tmp and run there: /tmp is noexec here.
+      PRE_BACKUP_SCRIPT_FILE: /usr/local/bin/pre-backup-check
       GUARD_HEADROOM_GIB: "8"
       GUARD_KEEP_MIN: "2"
       RCON_PASSWORD_FILE: /run/secrets/rcon
@@ -301,6 +290,12 @@ services:
       - type: bind
         source: ${HOME}/minecraft/backup-guard.sh
         target: /usr/local/bin/backup-guard
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/minecraft/pre-backup-check.sh
+        target: /usr/local/bin/pre-backup-check
         read_only: true
         bind:
           create_host_path: false

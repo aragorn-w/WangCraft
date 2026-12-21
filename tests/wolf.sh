@@ -7,7 +7,7 @@ set -uo pipefail
 
 REPO=$(dirname "$(readlink -f "$0")")/..
 WOLF=$REPO/wolf
-T=$(mktemp -d)
+T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 case $(readlink -f "$T") in /mnt/fast/wolf | /mnt/fast/wolf/*) echo "refusing: temp dir in Wolf's data" >&2; exit 1 ;; esac
 pass=0 fail=0

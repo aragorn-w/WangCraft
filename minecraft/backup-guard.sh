@@ -16,7 +16,9 @@
 # already did, such as quarantining an earlier archive, stays done).
 #
 # 1. Captures. The pre run writes /backups/.capture-state: one line per archive
-#    (device, inode, size, mtime, ctime, name). The post run removes it after
+#    (inode, size, mtime, ctime, name), after a first line naming the
+#    format (a state in another format makes a hold, never a quarantine).
+#    The post run removes it after
 #    quarantining every archive that is new or changed since then if the
 #    archiver exited non-zero (mc-backup keeps an archive when tar exits 1,
 #    "file changed as we read it"). If a pre run finds the file still there,
@@ -136,12 +138,14 @@ matches() {
     return "$rc"
 }
 
-signature() { stat -c '%d %i %s %.9Y %.9Z' -- "$1" || die "stat failed on $1"; }
+# Not the device number: a loop device can be numbered differently after a
+# reboot, which would make every archive look changed.
+signature() { stat -c '%i %s %.9Y %.9Z' -- "$1" || die "stat failed on $1"; }
 # What an <archive>.ok holds: this validator's generation, then the archive's
 # signature. Raise the generation whenever check_archive() gets stricter, so
 # every archive is checked again by the new rules (restore.sh expects the
 # same generation).
-validator=check10
+validator=check11
 ok_text() { printf '%s %s' "$validator" "$1"; }
 # marker_ok ARCHIVE SIGNATURE: its .ok exists and holds ok_text SIGNATURE; a
 # marker that cannot be read stops the guard.
@@ -188,6 +192,18 @@ in_state() {
     esac
 }
 
+# read_state: the capture state into $before. A state in another format
+# (an older guard's) cannot be compared: it makes a hold, never a quarantine.
+STATE_FORMAT="# capture-state 2: inode size mtime ctime name"
+read_state() {
+    before=$(cat -- "$state") || die "cannot read $state; leaving every archive alone"
+    if [[ ${before%%$'\n'*} != "$STATE_FORMAT" ]]; then
+        printf '%s %s is not in the format this guard writes; check the newest archives, then delete it and this file\n' \
+            "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$state" >>"$hold"
+        die "$state is not in this guard's format, so no archive can be judged by it; created $hold"
+    fi
+}
+
 # Quarantines every archive that is new or changed since the capture started.
 quarantine_since_state() {
     local archive
@@ -212,15 +228,19 @@ check_archive() {
         reason="zstd -t: ${err%%$'\n'*}"
         return 1
     fi
-    # Separate statuses: zstd may be ended by SIGPIPE (141) when tar stops at
-    # the end-of-archive marker before the stream ends; anything else from it
-    # is operational. Only tar's own complaints count against the archive.
+    # Separate statuses. tar stops reading at the end-of-archive marker, so
+    # cat drains the rest of the stream after it (zstd must never meet a
+    # closed pipe: with SIGPIPE ignored it fails rather than dies); the group
+    # keeps tar's status, or 200 if the drain fails. Any zstd failure here is
+    # operational (zstd -t passed above); only tar's own complaints count
+    # against the archive.
     local zrc trc
-    listing=$(zstd -dc -- "$a" | tar "${list_opts[@]}" -tvRf - 2>"$tmp/tar.err"; printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}")
+    listing=$(zstd -dc -- "$a" | { t=0; tar "${list_opts[@]}" -tvRf - 2>"$tmp/tar.err" || t=$?; cat >/dev/null || t=200; exit "$t"; }; printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}") # cat drains what tar leaves
     read -r zrc trc <<<"${listing##*$'\n'}"
     listing=${listing%$'\n'*}
     [[ $zrc =~ ^[0-9]+$ && $trc =~ ^[0-9]+$ ]] || die "could not read the exit statuses for $a"
-    [[ $zrc == 0 || $zrc == 141 ]] || die "zstd -dc exited $zrc on $a after zstd -t passed; leaving every archive alone"
+    [[ $zrc == 0 ]] || die "zstd -dc exited $zrc on $a after zstd -t passed; leaving every archive alone"
+    ((trc != 200)) || die "reading the rest of $a after tar failed; leaving every archive alone"
     ((trc < 126)) || die "tar exited $trc on $a; leaving every archive alone"
     if ((trc != 0)); then
         # Only tar's format diagnostics count against the archive; anything
@@ -346,7 +366,7 @@ check_archive() {
     # left out of a restore unseen. head keeps up to 1 MiB + 1 byte; cat
     # drains the rest (only if head succeeded), so the pipeline status is
     # real: zstd -t passed above, so a failure here is operational.
-    zstd -dc -- "$a" | tail -c +$((n * 512 + 1)) | { head -c 1048577 >"$tmp/end" && cat >/dev/null; } ||
+    zstd -dc -- "$a" | tail -c +$((n * 512 + 1)) | { head -c 1048577 >"$tmp/end" && cat >/dev/null; } || # cat drains what head leaves
         die "decompressing $a failed after zstd -t passed; leaving every archive alone"
     end_total=$(wc -c <"$tmp/end") || die "wc failed for $a; leaving every archive alone"
     end_nonzero=$(tr -d '\000' <"$tmp/end" | wc -c) || die "tr or wc failed for $a; leaving every archive alone"
@@ -366,7 +386,7 @@ fi
 # 1. captures
 status=${1:-0}
 if [[ $mode == pre && -e $state ]]; then
-    before=$(cat -- "$state") || die "cannot read $state; leaving every archive alone"
+    read_state
     quarantine_since_state "an earlier capture was never confirmed (the job stopped between writing and checking it)"
     rm -f -- "$state" || die "could not remove $state"
 elif [[ $mode == post ]]; then
@@ -376,12 +396,12 @@ elif [[ $mode == post ]]; then
         die "no capture state from the pre run, so this capture's archive cannot be told apart; created $hold and stopping before mc-backup prunes"
     fi
     # The state stays until the retention decision below.
-    before=$(cat -- "$state") || die "cannot read $state; leaving every archive alone"
+    read_state
     if [[ $status != 0 ]]; then
         # mc-backup passes the archiver's output log as the second argument;
         # keep its first lines (e.g. which file "changed as we read it").
         if [[ -n ${2:-} && -r $2 ]]; then
-            while IFS= read -r line; do log "archiver: $line"; done < <(grep -v '^$' -- "$2" | head -n 5)
+            while IFS= read -r line; do log "archiver: $line"; done < <(grep -v '^$' -- "$2" | sed -n '1,5p') # sed reads all of grep's output
         fi
         quarantine_since_state "the archiver exited with status $status"
     fi
@@ -538,7 +558,8 @@ fi
 # daylight saving time ends, or a clock correction), its name is later than
 # every existing one. Backups resume once the newest archive is two hours old.
 # (Names are UTC: checked at the start.)
-limit=$(date -d "@$(($(date +%s) - 7200))" +%Y%m%d-%H%M%S) || die "date failed"
+now_s=$(date +%s) || die "date failed"
+limit=$(date -d "@$((now_s - 7200))" +%Y%m%d-%H%M%S) || die "date failed"
 for archive in "$dest"/*.tar.zst; do
     if [[ ${archive##*/} =~ -([0-9]{8}-[0-9]{6})\.tar\.zst$ ]] && ! [[ ${BASH_REMATCH[1]} < $limit ]]; then
         die "$archive is stamped later than two hours ago ($limit): a capture now could reuse its name if the clock went back (daylight saving time ending, a clock correction); skipping this backup until it is two hours old"
@@ -547,14 +568,15 @@ done
 
 # Record what exists now, so the post run (or the next pre run) can tell this
 # capture's output apart.
-: >"$state.tmp"
+printf '%s\n' "$STATE_FORMAT" >"$state.tmp"
 for archive in "$dest"/*.tar.zst; do
     sig=$(signature "$archive")
     printf '%s %s\n' "$sig" "$archive" >>"$state.tmp"
 done
 mv -f -- "$state.tmp" "$state"
-# Tells PRE_BACKUP_SCRIPT (compose.yaml), which mc-backup runs next in this
-# same capture, that this run passed. /tmp is the container's own tmpfs,
-# empty at every start; PRE_BACKUP_SCRIPT deletes the token, so a capture
-# that skipped this run (mc-backup's paused branch) finds none.
+# Tells pre-backup-check.sh (PRE_BACKUP_SCRIPT_FILE in compose.yaml), which
+# mc-backup runs next in this same capture, that this run passed. /tmp is the
+# container's own tmpfs, empty at every start; pre-backup-check.sh deletes the
+# token, so a capture that skipped this run (mc-backup's paused branch) finds
+# none.
 printf '%s\n' "$PPID" >/tmp/backup-guard.pre-ran

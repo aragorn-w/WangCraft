@@ -1,0 +1,14 @@
+# ~/.config/systemd/user/minecraft-update.timer: systemd/minecraft-update.timer in the WangCraft repository
+# (linked by ../install.sh).
+# Mondays 05:15 by the system clock (the host's time zone), after the 04:00
+# nightly upgrade. Wall-clock OnCalendar only, no Persistent=: a missed run
+# simply waits a week. Enable once with
+#   systemctl --user enable --now minecraft-update.timer
+[Unit]
+Description=Weekly Minecraft server refresh (minecraft-update.service)
+
+[Timer]
+OnCalendar=Mon *-*-* 05:15:00
+
+[Install]
+WantedBy=timers.target

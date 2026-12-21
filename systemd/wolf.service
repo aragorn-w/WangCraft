@@ -1,0 +1,35 @@
+[Unit]
+Description=Wolf game streaming to Moonlight on one RTX 3090, on demand (~/wolf/README.md)
+# Not enabled: started by `stream-start` and stopped by `stream-stop`, like
+# ComfyUI, because a running stream holds a GPU.
+
+[Service]
+# wolf-up.sh is the supervisor: it takes ~/.local/state/gpu-owner.lock SHARED
+# (llama-server holds it exclusively, so the two never overlap; a conflict
+# exits 76) and gpu-job's maintenance lock SHARED (so the nightly never
+# installs driver packages under a stream), runs Wolf, and on any exit stops
+# Wolf's apps and Wolf before it releases the locks. Not restarted on failure.
+Type=exec
+# WOLF_GPU_UUID, the streaming card (wolf.env.example in ~/wolf).
+EnvironmentFile=%h/.config/wangcraft/wolf.env
+ExecStart=%h/wolf/wolf-up.sh
+# "active" (and `stream-start` returns) only once Wolf answers; fails if the
+# supervisor exits first.
+ExecStartPost=%h/wolf/wolf-ready.sh
+# The same cleanup again, in case the supervisor was killed before it could
+# do its own (a timeout's SIGKILL, the OOM killer).
+ExecStopPost=%h/wolf/wolf-down.sh
+# SIGTERM to the supervisor alone: it stops the apps gracefully, then Wolf
+# (up to about 90 s), and only then exits. Anything left in the unit gets
+# SIGKILL after that, or when TimeoutStopSec runs out.
+KillMode=mixed
+# Holds the "compose started" mark wolf-ready.sh waits for; systemd removes it
+# when the unit stops.
+RuntimeDirectory=wolf
+# The first start after a driver update downloads NVIDIA's installer and
+# rebuilds the driver volume, and a start during the nightly's package install
+# waits for it.
+TimeoutStartSec=25min
+# Two cleanups of at most 100 s each (wolf-down.sh's budget), compose's end
+# (15 s) and some margin.
+TimeoutStopSec=240

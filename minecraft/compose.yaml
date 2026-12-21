@@ -1,0 +1,328 @@
+# ~/minecraft/compose.yaml: minecraft/compose.yaml in the WangCraft repository
+# (~/minecraft links to that folder; ../install.sh).
+# Minecraft Java server for the owner and up to ~14 friends (set up 2026-12-11).
+# README.md beside this file has the admin commands, the restore procedure and
+# the reasons for each choice below.
+#
+# Ingress: a playit.gg tunnel (free tier, Global Anycast). The playit agent
+# makes only OUTBOUND connections, so nothing is open on the host or on the
+# apartment router. Players join the tunnel's address (MC_ADDRESS in ./.env;
+# an SRV record supplies the port). The tunnel was created through playit's API with the
+# agent's own key (a self-managed agent); its origin is
+# 127.0.0.1:25565.
+#
+# Layout: four containers, three of which share ONE network namespace (a pod):
+#   netns      pause container that owns the namespace on the dedicated bridge
+#              br-minecraft. If it is ever restarted or recreated on its own,
+#              the other three lose their network: recover with
+#              `mc-stack down && mc-stack up -d`, and change this service only
+#              with a whole-project `mc-stack up -d`.
+#   minecraft  Paper server. SERVER_IP binds both the game port (25565) and
+#              RCON (25575) to 127.0.0.1 in the namespace, so neither is on the
+#              bridge; nothing is published on any host interface.
+#   playit     the playit.gg agent. A tunnel's origin is set on playit's side,
+#              not here, so the agent must not run on the host network: from
+#              this namespace a hijacked tunnel reaches only the game port and
+#              RCON (random password), never the host's loopback services (Open
+#              WebUI, llama-server, ComfyUI).
+#   backup     itzg/mc-backup: a tar.zst of /data every 24 h, newest 7 kept,
+#              guarded by ./backup-guard.sh.
+# Egress: /etc/nftables.conf (its rules for this: ../host/nftables.wangcraft.conf) drops
+# everything from br-minecraft to the host itself, and any forwarded traffic that
+# is not leaving through the uplink or that goes to a private, tailnet,
+# loopback, link-local, documentation or multicast range. Docker starts only
+# after that firewall has loaded (a docker.service drop-in with
+# Requires=/After=nftables.service; ../host/README.md).
+# Every container runs as the unprivileged system user `minecraft` (uid/gid in
+# ./.env, which is not in the repository (./env.example): MC_UID and
+# MC_GID, the minecraft system user's, and HOST_GID, the admin user's group), with no capabilities, no-new-privileges and a read-only root filesystem.
+# Data: /mnt/fast/minecraft/vol/{data,backups} (owner minecraft, 0700) on a
+# fixed-size 80 GiB ext4 volume (an image file on /mnt/fast, mounted from
+# /etc/fstab), so the server and its backups can never take more of the
+# research disk than that; secrets in /mnt/fast/minecraft/secrets/
+# {playit.secret,rcon.password} (owner minecraft, 0400). None of it is in the
+# repository. Binds never create a missing source path, so with the volume
+# unmounted the containers fail instead of starting an empty world elsewhere.
+# World borders (README) bound the world; ./backup-guard.sh keeps the backups
+# from crowding it out.
+# Ops (aliases in ~/.bash_aliases): `mc-stack ps | up -d | logs -f minecraft`,
+# `mc-cmd <console command>` (for example `mc-cmd whitelist add NAME`).
+# Updates: ~/.config/systemd/user/minecraft-update.timer runs ./update.sh
+# weekly: it pulls the moving images (java25, mc-backup latest) and recreates
+# the server, which also picks up the newest Paper build for VERSION. playit and pause are
+# pinned by digest and move only by hand (playit-agent#194 broke IPv4-only
+# hosts in 1.0.10; test a new agent before pinning it).
+name: minecraft
+
+services:
+  netns:
+    image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    container_name: minecraft-netns
+    restart: unless-stopped
+    networks:
+      - minecraft
+    user: "${MC_UID:?set MC_UID in ~/minecraft/.env}:${MC_GID:?set MC_GID in ~/minecraft/.env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 32m
+    memswap_limit: 32m
+    pids_limit: 16
+    logging:
+      driver: "none"
+
+  minecraft:
+    image: itzg/minecraft-server:java25
+    container_name: minecraft
+    restart: unless-stopped
+    network_mode: "service:netns"
+    depends_on:
+      - netns
+    user: "${MC_UID:?set MC_UID in ~/minecraft/.env}:${MC_GID:?set MC_GID in ~/minecraft/.env}"
+    read_only: true
+    # noexec (the compose default), so Netty cannot load its native epoll
+    # library from here and uses Java NIO instead; fine at this player count.
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # 8 GiB heap (MEMORY) plus JVM overhead and the /tmp tmpfs. Equal
+    # memswap_limit: no swap for the container.
+    mem_limit: 12g
+    memswap_limit: 12g
+    cpus: 8
+    pids_limit: 1024
+    ulimits:
+      core: 0
+    # itzg stops the server over RCON and waits up to STOP_DURATION (90 s) for
+    # the world save; docker must not SIGKILL it before that.
+    stop_grace_period: 2m
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      # Paper 26.3 is the newest STABLE Paper (26.4 is alpha as of
+      # 2026-12-11). ViaVersion lets 26.4 clients join. Move VERSION once
+      # Paper marks 26.4 stable (https://fill.papermc.io/v3/projects/paper).
+      VERSION: "26.3"
+      MEMORY: 8G
+      USE_AIKAR_FLAGS: "true"
+      # Otherwise a missing paper-global.yml, paper-world-defaults.yml or
+      # spigot.yml is fetched from a third-party GitHub repository before the
+      # first start; a tampered
+      # paper-global.yml could turn on Velocity forwarding and let anyone with
+      # its secret log in as any player. Paper writes its own defaults instead.
+      SKIP_DOWNLOAD_DEFAULTS: "true"
+      TZ: America/Los_Angeles
+      # Game port and RCON on loopback only (the agent and the backup sidecar
+      # share this namespace and connect to 127.0.0.1).
+      SERVER_IP: 127.0.0.1
+      ONLINE_MODE: "true"
+      ENFORCE_SECURE_PROFILE: "true"
+      # Whitelist on and enforced. Entries here are MERGED into the existing
+      # whitelist.json and ops.json at each start: `mc-cmd whitelist add NAME`
+      # persists, and removing someone listed here needs this list changed too.
+      ENFORCE_WHITELIST: "true"
+      # The owner's Java profile name comes from ./.env (MC_OWNER).
+      WHITELIST: |
+        ${MC_OWNER:?set MC_OWNER in ~/minecraft/.env}
+      OPS: |
+        ${MC_OWNER:?set MC_OWNER in ~/minecraft/.env}
+      # Resolve names with Mojang itself instead of the default third party.
+      USER_API_PROVIDER: mojang
+      MAX_PLAYERS: "15"
+      DIFFICULTY: normal
+      MODE: survival
+      SPAWN_PROTECTION: "0"
+      # The server-list ping is public (anyone with the address); do not list
+      # who is online there.
+      HIDE_ONLINE_PLAYERS: "true"
+      ENABLE_QUERY: "false"
+      # Every player arrives from 127.0.0.1 (the agent), so their real IPs are
+      # not known here and there is nothing to log. PROXY protocol would
+      # restore them but break the healthcheck and the backup sidecar, which
+      # connect locally without it.
+      LOG_IPS: "false"
+      RCON_PASSWORD_FILE: /run/secrets/rcon
+      STOP_DURATION: "90"
+      # Chat is in these logs; keep about a week of them.
+      ROLLING_LOG_MAX_FILES: "7"
+      MODRINTH_PROJECTS: |
+        viaversion
+        chunky
+    volumes:
+      - type: bind
+        source: /mnt/fast/minecraft/vol/data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/fast/minecraft/secrets/rcon.password
+        target: /run/secrets/rcon
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  playit:
+    image: ghcr.io/playit-cloud/playit-agent:2.1.0@sha256:687c4c49cfff72715f61b2ab4a0a2cde8b4c26dafb717ab2f9f4d848ab0f234b
+    container_name: minecraft-playit
+    restart: unless-stopped
+    network_mode: "service:netns"
+    depends_on:
+      - netns
+    user: "${MC_UID:?set MC_UID in ~/minecraft/.env}:${MC_GID:?set MC_GID in ~/minecraft/.env}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 128
+    # The image's entrypoint reads SECRET_KEY_FILE and passes the key to
+    # playitd as --secret=<key>, which puts it in the host's process list.
+    # Run playitd directly and let it read the file itself. The other flags
+    # are what the entrypoint would add (--platform-docker), plus a socket and
+    # certificate directory that a non-root user can write (certificates are
+    # only for HTTPS tunnels, which this agent has none of).
+    entrypoint: ["/usr/local/bin/playitd"]
+    command:
+      - --secret-path=/run/secrets/playit
+      - --platform-docker
+      - --socket-path=/tmp/playitd.sock
+      - --cert-dir=/tmp/certs
+    volumes:
+      - type: bind
+        source: /mnt/fast/minecraft/secrets/playit.secret
+        target: /run/secrets/playit
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+      options:
+        max-size: "2m"
+        max-file: "2"
+
+  backup:
+    image: itzg/mc-backup:latest
+    container_name: minecraft-backup
+    restart: unless-stopped
+    network_mode: "service:netns"
+    depends_on:
+      - minecraft
+    user: "${MC_UID:?set MC_UID in ~/minecraft/.env}:${MC_GID:?set MC_GID in ~/minecraft/.env}"
+    # ./backup-guard.sh belongs to the user whose checkout this is (group
+    # HOST_GID); the extra group lets this container read and run it even when
+    # the checkout's mode is 0750.
+    # Its other mounts are owned by minecraft, so the group grants nothing else.
+    group_add:
+      - "${HOST_GID:?set HOST_GID in ~/minecraft/.env}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 128
+    environment:
+      BACKUP_METHOD: tar
+      TAR_COMPRESS_METHOD: zstd
+      BACKUP_NAME: world
+      INITIAL_DELAY: 10m
+      BACKUP_INTERVAL: 24h
+      # A recovery point every day, played or not (an idle day's archive is
+      # cheap, and pausing could skip a short session entirely).
+      PAUSE_IF_NO_PLAYERS: "false"
+      # Keep the newest 7 archives, by count rather than age, so days without
+      # a good backup never age out the last good copies; backup-guard.sh
+      # (below) keeps damaged or unconfirmed archives out of that count.
+      PRUNE_BACKUPS_DAYS: "0"
+      PRUNE_BACKUPS_COUNT: "7"
+      # ./backup-guard.sh (its header has the details), before and after each
+      # backup. It never deletes an archive it could have misjudged: suspect
+      # ones (failed validation, a capture whose archiver failed, a capture
+      # that was never confirmed) are renamed *.damaged*, out of the count, and
+      # left for a person. For space it deletes only validated archives beyond
+      # the newest GUARD_KEEP_MIN; if that is not enough for an archive as
+      # large as /data plus GUARD_HEADROOM_GIB, it skips the backup (fail
+      # closed) and says how many *.damaged files are waiting.
+      PRE_SAVE_ALL_SCRIPT_FILE: /usr/local/bin/backup-guard
+      POST_BACKUP_SCRIPT_FILE: /usr/local/bin/backup-guard
+      # When /data/.paused exists (the server image's autopause, not enabled
+      # here), mc-backup skips the guard's first run and its own lock and
+      # writes an archive anyway, every time the container starts. This runs
+      # right before every capture, paused or not (mc-backup writes it to
+      # /tmp/pre-backup; the loop runs under set -e, so exit 1 ends it before
+      # an archive is written), and lets it go ahead only if the guard's first
+      # run passed in this same capture: that run leaves a token in /tmp
+      # naming the loop's pid, which this deletes. ($$ is compose's escape
+      # for a literal $.)
+      PRE_BACKUP_SCRIPT: |
+        token=$$(cat /tmp/backup-guard.pre-ran 2>/dev/null) || token=
+        if ! rm -f /tmp/backup-guard.pre-ran || [ -e /tmp/backup-guard.pre-ran ]; then
+          echo "backup-guard: could not delete the token /tmp/backup-guard.pre-ran; no backup" >&2
+          exit 1
+        fi
+        if [ -z "$$token" ] || [ "$$token" != "$$PPID" ]; then
+          echo "backup-guard: the guard's first run did not pass in this capture (paused server?); no backup" >&2
+          exit 1
+        fi
+      GUARD_HEADROOM_GIB: "8"
+      GUARD_KEEP_MIN: "2"
+      RCON_PASSWORD_FILE: /run/secrets/rcon
+      # UTC, not local time: mc-backup names archives by this zone's clock,
+      # and the guard needs those names in time order, which local time
+      # breaks when daylight saving time ends (backup-guard.sh, before it
+      # records the capture). Archives made before 2026-12-21 carry Pacific
+      # time in their names.
+      TZ: UTC
+    volumes:
+      - type: bind
+        source: /mnt/fast/minecraft/vol/data
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/fast/minecraft/vol/backups
+        target: /backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/minecraft/backup-guard.sh
+        target: /usr/local/bin/backup-guard
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/fast/minecraft/secrets/rcon.password
+        target: /run/secrets/rcon
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+      options:
+        max-size: "2m"
+        max-file: "2"
+
+networks:
+  minecraft:
+    driver: bridge
+    driver_opts:
+      # A fixed name, so /etc/nftables.conf can match it (iifname).
+      com.docker.network.bridge.name: br-minecraft
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.31.42.0/24

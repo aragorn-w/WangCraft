@@ -1,0 +1,8 @@
+# The Minecraft lines of /etc/fstab on the host (2026-12-11). Append them, then
+# `sudo systemctl daemon-reload && sudo systemctl start mnt-fast-minecraft-vol.mount`.
+# Minecraft server volume (~/minecraft/README.md): a fixed-size 80 GiB ext4 image
+# on /mnt/fast, so the game data and its backups can never use more of /mnt/fast.
+# nofail: a missing image must not stop the boot (the containers then fail closed).
+# X-fstrim.notrim: the daily fstrim must not punch holes in the image, which is
+# preallocated (fallocate) so it can never need more of /mnt/fast later.
+/mnt/fast/minecraft/volume.img /mnt/fast/minecraft/vol ext4 loop,nofail,noatime,nodev,nosuid,X-fstrim.notrim,x-systemd.requires-mounts-for=/mnt/fast 0 0

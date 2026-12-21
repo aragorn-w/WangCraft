@@ -1,0 +1,391 @@
+# Wolf's config, seeded once by wolf-up.sh into
+# /mnt/fast/wolf/cfg/config.toml (never overwritten there: Wolf adds paired
+# clients to it). Built from Wolf v2026.12's default
+# (src/moonlight-server/state/default/config.v7.toml): the hostname, HEVC on and
+# AV1 off (an RTX 3090 encodes H.264 and HEVC only), one profile with two
+# apps, and Wolf's own default [gstreamer] section, unchanged (MIT License,
+# Games on Whales: ../THIRD_PARTY_NOTICES.md).
+# The name Moonlight shows; wolf-up.sh fills in this host's short hostname.
+hostname = "@HOSTNAME@"
+uuid = "@UUID@"
+support_hevc = true
+support_av1 = false
+config_version = 7
+paired_clients = []
+
+# What Moonlight shows: Minecraft (Prism Launcher with Java 25,
+# prismlauncher.Dockerfile here), and Wolf's test pattern for checking the
+# stream without a game.
+[[profiles]]
+id = "moonlight-profile-id"
+
+[[profiles.apps]]
+title = "Minecraft"
+icon_png_path = "https://games-on-whales.github.io/wildlife/apps/prismlauncher/assets/icon.png"
+start_virtual_compositor = true
+
+[profiles.apps.runner]
+type = "docker"
+name = "WolfMinecraft"
+image = "wolf-prismlauncher:java25"
+mounts = []
+# UMASK: the image defaults to 000, so Prism's files (Microsoft tokens
+# included) would be world-writable; 022 keeps them the user's. Not 077: the
+# image's root init copies NVIDIA's Vulkan and EGL files under the same umask,
+# and the game's user must read them (with 077 it fell back to llvmpipe).
+# NVIDIA_VISIBLE_DEVICES=void: see base_create_json.
+# GOW_REQUIRED_DEVICES: the image's init adds the game's user to the group of
+# each device listed; /dev/nvidia* are root:root 0666 here, so listing them
+# (Wolf's default) put the game in group root (gid 0 on the host too) for
+# nothing. The DRM nodes give it video and render.
+# TINI_KILL_PROCESS_GROUP=1 with "Init": true (base_create_json): Docker's
+# init (tini) becomes PID 1 and passes a stop signal to the whole process
+# group (the start script, gamescope, Prism), so `docker stop`, which Wolf uses
+# when a stream ends, quits the game instead of waiting to SIGKILL it (the
+# image's start script, as PID 1, ignores SIGTERM). Measured: 0.6 s, not 10 s.
+# RUN_GAMESCOPE, not Wolf's default RUN_SWAY: the image's sway 1.12 (wlroots
+# 0.20.2) aborts at once under Wolf on NVIDIA ("legacy_drm_handle_device:
+# Assertion `wl->drm_render_name == NULL' failed", exit 134; gow issue #366
+# reports the same for sway >= 1.10 and gamescope working). Measured
+# 2026-12-20: gamescope renders on the streaming card and runs Prism. Its
+# "No CAP_SYS_NICE" warning is the image's: it runs as the game's user (not root) and the
+# binary has no file capability.
+# HOME=/home/retro/home: Wolf mounts the game's folder as /home/retro and its
+# udev subfolder as /run/udev; with HOME one level down, the image's start
+# script makes only that subfolder the game's and /home/retro stays root's,
+# so the game cannot rename udev and leave a symlink there for Docker to
+# follow at the next launch (wolf-check.py; measured: "Permission denied").
+env = [
+    "RUN_GAMESCOPE=1",
+    "HOME=/home/retro/home",
+    "GOW_REQUIRED_DEVICES=/dev/input/event* /dev/dri/*",
+    "UMASK=022",
+    "NVIDIA_VISIBLE_DEVICES=void",
+    "TINI_KILL_PROCESS_GROUP=1",
+]
+devices = []
+ports = []
+# Wolf adds the streaming card's nodes, the virtual input devices, the
+# Wayland and PulseAudio sockets and the app's home (profile_data), all
+# read-write, and replaces DeviceCgroupRules. On top of that:
+# - Labels: wolf-down.sh finds every app container by it.
+# - NetworkMode: the wolf-apps network (bridge br-wolf-apps), which
+#   /etc/nftables.conf confines to the public internet: no LAN, tailnet or
+#   the host. The app reaches Wolf through Unix sockets only.
+# - Binds: the NVIDIA driver volume READ-ONLY. Wolf mounts it read-write
+#   itself when NVIDIA_DRIVER_VOLUME_NAME is set, so compose.yaml leaves that
+#   unset; then Wolf would ask the NVIDIA container runtime for every GPU,
+#   which DeviceRequests (present, empty), Runtime and the
+#   NVIDIA_VISIBLE_DEVICES=void above all prevent (runners/docker.cpp at
+#   v2026.12).
+# - SecurityOpt no-new-privileges: the game's user (after gosu) cannot
+#   become root through the image's setuid programs (sudo, pkexec, mount).
+# - No IpcMode host and no CapAdd (Games on Whales' example has both): the
+#   app shares no IPC or /dev/shm with the host, and keeps Docker's default
+#   capabilities (MKNOD included, which Wolf's device hot-plug uses).
+# - Init: see TINI_KILL_PROCESS_GROUP above.
+# - Memory (16 GiB, no swap beyond it), PidsLimit and NanoCpus (8 CPUs):
+#   these bound how much memory, how many tasks and how much CPU time a
+#   broken or hostile mod can take from the research jobs (not disk or
+#   network bandwidth, or GPU time on the streaming card). CgroupParent
+#   puts every game under wolfgames.slice (../host/wolfgames.slice), which
+#   caps all of them together, however many clients are paired.
+# - Dns: public resolvers, so Docker's resolver for the games' network never
+#   forwards to the host's own resolver and its upstreams.
+# - Tmpfs /tmp and /var/tmp (2 GiB and 1 GiB, counted in Memory) and
+#   LogConfig (3 x 10 MB): the game's scratch files and log cannot fill
+#   Docker's disk. Its persistent files are on Wolf's fixed-size volume. Not
+#   bounded: the container's writable layer on the host's root disk (overlay2 on
+#   ext4 has no per-container quota); README.md says what can grow there.
+# wolf-up.sh refuses to start Wolf if a docker app here has any other
+# HostConfig key, or lacks one of these (the live config.toml outlives this
+# seed, so it checks that file).
+base_create_json = """
+{
+  "Labels": { "wangcraft.wolf": "app" },
+  "HostConfig": {
+    "NetworkMode": "wolf-apps",
+    "Runtime": "runc",
+    "DeviceRequests": [],
+    "Binds": ["nvidia-driver-vol:/usr/nvidia:ro"],
+    "SecurityOpt": ["no-new-privileges:true"],
+    "Privileged": false,
+    "Init": true,
+    "Memory": 17179869184,
+    "MemorySwap": 17179869184,
+    "PidsLimit": 4096,
+    "NanoCpus": 8000000000,
+    "Tmpfs": { "/tmp": "size=2g", "/var/tmp": "size=1g" },
+    "CgroupParent": "wolfgames.slice",
+    "Dns": ["1.1.1.1", "8.8.8.8"],
+    "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "3" } }
+  }
+}
+\
+"""
+
+[[profiles.apps]]
+title = "Test ball"
+start_virtual_compositor = false
+start_audio_server = false
+
+[profiles.apps.runner]
+type = "process"
+run_cmd = "sh -c \"while :; do echo 'running...'; sleep 10; done\""
+
+[profiles.apps.video]
+source = """
+videotestsrc pattern=ball flip=true is-live=true !
+video/x-raw, framerate={fps}/1
+\
+"""
+
+[profiles.apps.audio]
+source = "audiotestsrc wave=ticks is-live=true"
+
+[gstreamer]
+
+[gstreamer.video]
+
+default_source = 'interpipesrc name=interpipesrc_{}_video listen-to={session_id}_video is-live=true stream-sync=restart-ts max-bytes=0 max-buffers=1 leaky-type=downstream'
+default_sink = """
+queue ! \
+rtpmoonlightpay_video name=moonlight_pay \
+payload_size={payload_size} fec_percentage={fec_percentage} min_required_fec_packets={min_required_fec_packets} !
+appsink sync=false max-buffers=1 drop=true name=wolf_udp_sink
+"""
+
+######################
+# Default settings for the main encoders
+# To avoid repetition between H264, HEVC and AV1 encoders
+[gstreamer.video.defaults.nvcodec]
+video_params = """
+cudaupload !
+cudaconvertscale add-borders=true !
+video/x-raw(memory:CUDAMemory), width={width}, height={height}, \
+chroma-site={color_range}, format=NV12, colorimetry={color_space}, pixel-aspect-ratio=1/1\
+"""
+
+video_params_zero_copy = """
+cudaupload !
+cudaconvertscale add-borders=true !
+video/x-raw(memory:CUDAMemory),format=NV12, width={width}, height={height}, pixel-aspect-ratio=1/1
+"""
+
+[gstreamer.video.defaults.qsv]
+video_params = """
+videoconvertscale !
+video/x-raw, chroma-site={color_range}, width={width}, height={height}, format=NV12,
+colorimetry={color_space}, pixel-aspect-ratio=1/1\
+"""
+
+video_params_zero_copy = """
+vapostproc add-borders=true !
+video/x-raw(memory:VAMemory), format=NV12, width={width}, height={height}, pixel-aspect-ratio=1/1\
+"""
+
+[gstreamer.video.defaults.va]
+video_params = """
+vapostproc add-borders=true !
+video/x-raw, chroma-site={color_range}, width={width}, height={height}, format=NV12,
+colorimetry={color_space}, pixel-aspect-ratio=1/1\
+"""
+
+video_params_zero_copy = """
+vapostproc add-borders=true !
+video/x-raw(memory:VAMemory), format=NV12, width={width}, height={height}, pixel-aspect-ratio=1/1\
+"""
+
+######################
+# HEVC encoders
+# Order here matters: Wolf will try them in order and pick the first one that's not failing
+###
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "nvcodec"
+check_elements = ["nvh265enc", "cudaconvertscale", "cudaupload"]
+encoder_pipeline = """
+nvh265enc gop-size=-1 bitrate={bitrate} vbv-buffer-size={vbv_buffer_size} aud=false rc-mode=cbr zerolatency=true preset=p1 tune=ultra-low-latency multi-pass=two-pass-quarter !
+h265parse !
+video/x-h265, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "va"
+check_elements = ["vah265enc", "vapostproc"]
+encoder_pipeline = """
+vah265enc aud=false b-frames=0 ref-frames=1 num-slices={slices_per_frame} bitrate={bitrate} cpb-size={vbv_buffer_size} min-qp=20 key-int-max=1024 rate-control=cbr target-usage=6 !
+h265parse !
+video/x-h265, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "qsv"
+check_elements = ["qsvh265enc", "vapostproc"]
+encoder_pipeline = """
+qsvh265enc b-frames=0 gop-size=0 idr-interval=1 ref-frames=1 bitrate={bitrate} rate-control=cbr low-latency=1 target-usage=6 !
+h265parse !
+video/x-h265, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "va"
+check_elements = ["vah265lpenc", "vapostproc"] # lp: (Low Power)
+encoder_pipeline = """
+vah265lpenc aud=false b-frames=0 ref-frames=1 num-slices={slices_per_frame} bitrate={bitrate} cpb-size={vbv_buffer_size} min-qp=20 key-int-max=1024 rate-control=cbr target-usage=6 !
+h265parse !
+video/x-h265, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "x265" # SW Encoding
+check_elements = ["x265enc"]
+video_params = """
+videoconvertscale !
+videorate !
+video/x-raw, width={width}, height={height}, framerate={fps}/1, format=I420,
+chroma-site={color_range}, colorimetry={color_space}\
+"""
+video_params_zero_copy = """
+videoconvertscale !
+videorate !
+video/x-raw, width={width}, height={height}, framerate={fps}/1, format=I420,
+chroma-site={color_range}, colorimetry={color_space}\
+"""
+encoder_pipeline = """
+x265enc tune=zerolatency speed-preset=superfast bitrate={bitrate}
+option-string="info=0:keyint=-1:qp=28:repeat-headers=1:slices={slices_per_frame}:aud=0:annexb=1:log-level=3:open-gop=0:bframes=0:intra-refresh=0" !
+video/x-h265, profile=main, stream-format=byte-stream\
+"""
+
+
+######################
+# H264 encoders
+# Order here matters: Wolf will try them in order and pick the first one that's not failing
+###
+[[gstreamer.video.h264_encoders]]
+plugin_name = "nvcodec"
+check_elements = ["nvh264enc", "cudaconvertscale", "cudaupload"]
+encoder_pipeline = """
+nvh264enc preset=low-latency-hq zerolatency=true gop-size=0 rc-mode=cbr-ld-hq bitrate={bitrate} vbv-buffer-size={vbv_buffer_size} aud=false !
+h264parse !
+video/x-h264, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "va"
+check_elements = ["vah264enc", "vapostproc"]
+encoder_pipeline = """
+vah264enc aud=false b-frames=0 ref-frames=1 num-slices={slices_per_frame} bitrate={bitrate} cpb-size={vbv_buffer_size} min-qp=20 key-int-max=1024 rate-control=cbr target-usage=6 !
+h264parse !
+video/x-h264, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "va"
+check_elements = ["vah264lpenc", "vapostproc"] # lp: (Low Power)
+encoder_pipeline = """
+vah264lpenc aud=false b-frames=0 ref-frames=1 num-slices={slices_per_frame} bitrate={bitrate} cpb-size={vbv_buffer_size} min-qp=20 key-int-max=1024 rate-control=cbr target-usage=6 !
+h264parse !
+video/x-h264, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "qsv"
+check_elements = ["qsvh264enc", "vapostproc"]
+encoder_pipeline = """
+qsvh264enc b-frames=0 gop-size=0 idr-interval=1 ref-frames=1 bitrate={bitrate} rate-control=cbr target-usage=6  !
+h264parse !
+video/x-h264, profile=main, stream-format=byte-stream\
+"""
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "x264" # SW Encoding
+check_elements = ["x264enc"]
+encoder_pipeline = """
+x264enc pass=qual tune=zerolatency speed-preset=superfast b-adapt=false bframes=0 ref=1
+sliced-threads=true threads={slices_per_frame} option-string="slices={slices_per_frame}:keyint=infinite:open-gop=0"
+b-adapt=false bitrate={bitrate} aud=false !
+video/x-h264, profile=high, stream-format=byte-stream\
+"""
+
+##############
+# AV1 encoders
+###
+[[gstreamer.video.av1_encoders]]
+plugin_name = "nvcodec"
+check_elements = ["nvav1enc", "cudaconvertscale", "cudaupload"]
+encoder_pipeline = """
+nvav1enc gop-size=-1 bitrate={bitrate} vbv-buffer-size={vbv_buffer_size} rc-mode=cbr zerolatency=true preset=p1 tune=ultra-low-latency multi-pass=two-pass-quarter !
+av1parse !
+video/x-av1, stream-format=obu-stream, alignment=frame, profile=main\
+"""
+
+[[gstreamer.video.av1_encoders]]
+plugin_name = "va"
+check_elements = ["vaav1enc", "vapostproc"]
+encoder_pipeline = """
+vaav1enc ref-frames=1 bitrate={bitrate} cpb-size={vbv_buffer_size} key-int-max=1024 rate-control=cbr min-qp=20 target-usage=6 !
+av1parse !
+video/x-av1, stream-format=obu-stream, alignment=frame, profile=main\
+"""
+
+[[gstreamer.video.av1_encoders]]
+plugin_name = "va"
+check_elements = ["vaav1lpenc", "vapostproc"] # LP = Low Power
+encoder_pipeline = """
+vaav1lpenc ref-frames=1 bitrate={bitrate} cpb-size={vbv_buffer_size} key-int-max=1024 rate-control=cbr min-qp=20 target-usage=6 !
+av1parse !
+video/x-av1, stream-format=obu-stream, alignment=frame, profile=main\
+"""
+
+[[gstreamer.video.av1_encoders]]
+plugin_name = "qsv"
+check_elements = ["qsvav1enc", "vapostproc"]
+encoder_pipeline = """
+qsvav1enc gop-size=0 ref-frames=1 bitrate={bitrate} rate-control=cbr low-latency=1 target-usage=6 !
+av1parse !
+video/x-av1, stream-format=obu-stream, alignment=frame, profile=main\
+"""
+
+[[gstreamer.video.av1_encoders]]
+plugin_name = "aom"
+check_elements = ["av1enc"]
+video_params = """
+videoconvertscale !
+videorate !
+video/x-raw, width={width}, height={height}, framerate={fps}/1, format=I420,
+chroma-site={color_range}, colorimetry={color_space}\
+"""
+video_params_zero_copy = """
+videoconvertscale !
+videorate !
+video/x-raw, width={width}, height={height}, framerate={fps}/1, format=I420,
+chroma-site={color_range}, colorimetry={color_space}\
+"""
+encoder_pipeline = """
+av1enc usage-profile=realtime end-usage=vbr target-bitrate={bitrate} !
+av1parse !
+video/x-av1, stream-format=obu-stream, alignment=frame, profile=main\
+"""
+
+###########
+# Audio
+###
+[gstreamer.audio]
+default_source = """
+interpipesrc name=interpipesrc_{}_audio listen-to={session_id}_audio is-live=true stream-sync=restart-ts max-bytes=0 max-buffers=3 block=false\
+"""
+
+default_audio_params = "queue max-size-buffers=3 leaky=downstream ! audiorate ! audioconvert"
+
+default_opus_encoder = """
+opusenc bitrate={bitrate} bitrate-type=cbr frame-size={packet_duration} bandwidth=fullband \
+audio-type=restricted-lowdelay max-payload-size=1400\
+"""
+
+default_sink = """
+queue ! \
+rtpmoonlightpay_audio name=moonlight_pay packet_duration={packet_duration} encrypt={encrypt} \
+aes_key="{aes_key}" aes_iv="{aes_iv}" !
+appsink name=wolf_udp_sink\
+"""

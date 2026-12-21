@@ -1,0 +1,151 @@
+# Wolf: game streaming from this host to Moonlight (README.md here). Started on
+# demand by the systemd --user unit wolf.service (`stream-start`), whose
+# supervisor wolf-up.sh resolves the streaming card from its UUID, exports the
+# ${WOLF_*} values below, prepares the driver volume, the app image and the
+# apps' network, runs `docker compose up` here, and on exit removes Wolf and
+# its apps (wolf-down.sh) before it releases the GPU locks.
+#
+# Wolf streams one RTX 3090, the card WOLF_GPU_UUID names
+# (~/.config/wangcraft/wolf.env), looked up by UUID at every start. Its device list is that card's nodes
+# plus one more, /dev/nvidia<index>, which NVIDIA's encoder library opens by
+# the card's NVML index; on this host that is ANOTHER card's node (see wolf-up.sh).
+# Measured: the encoder still runs on this card only. Wolf's NVIDIA encoder
+# otherwise takes the first card (wolf issue #298), and CUDA_VISIBLE_DEVICES
+# pins CUDA (the encoder's) to this one. Wolf gives each app container only
+# the card's own nodes, so the game renders here too, as Wolf recommends.
+#
+# Privileges are Wolf's documented ones (quickstart, "Nvidia (Manual)"): the
+# Docker socket (it starts each app in its own container) and /dev with
+# udev, so the virtual mouse, keyboard and gamepads it creates reach the app.
+# That is root on the host; its ports are reachable from the tailnet only
+# (/etc/nftables.conf), and only paired Moonlight clients can stream. The
+# apps themselves get far less (config.toml's base_create_json): their own
+# internet-only network, no extra capabilities, no-new-privileges, and the
+# driver volume read-only.
+#
+# PulseAudio runs in its own container (pulse), not inside Wolf's as the image
+# would: every app is a PulseAudio client, and PulseAudio lets any client load
+# modules (Wolf itself loads a null sink per session), for example a LADSPA
+# plugin from a path the client names, which inside Wolf's root, Docker-socket
+# container would be code execution on the host. In its own container it is
+# root without capabilities, without a network and without any of Wolf's
+# mounts, sharing only the runtime volume that holds the sockets. Wolf's own
+# API socket, which controls Wolf, is moved out of that volume to a tmpfs.
+name: wolf
+
+services:
+  pulse:
+    # The Wolf image's own pulseaudio binary, run directly (not its init).
+    image: ghcr.io/games-on-whales/wolf:stable@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8
+    container_name: wolf-pulse
+    restart: "no"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    environment:
+      HOME: /tmp
+      XDG_RUNTIME_DIR: /tmp
+    entrypoint: ["pulseaudio"]
+    # Wolf's supervisord.conf command, plus --disallow-exit (no client can
+    # stop it) and no pid file (read-only root).
+    command:
+      - -n
+      - --daemonize=false
+      - --fail=true
+      - --exit-idle-time=-1
+      - --disallow-exit
+      - --use-pid-file=false
+      - --load=module-native-protocol-unix auth-anonymous=1 socket=/run/user/wolf/pulse-socket
+      - --load=module-always-sink
+      - --log-target=stderr
+    volumes:
+      - runtime:/run/user/wolf
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/user/wolf/pulse-socket"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  wolf:
+    image: ghcr.io/games-on-whales/wolf:stable@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8
+    container_name: wolf
+    network_mode: host
+    restart: "no"
+    # Time for supervisord to stop Wolf (about 2 s seen).
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    depends_on:
+      pulse:
+        condition: service_healthy
+    environment:
+      # NVIDIA_DRIVER_VOLUME_NAME is deliberately NOT set: with it, Wolf
+      # mounts the driver volume into every app read-write (its runner
+      # hardcodes "rw"). Instead each app mounts it read-only through
+      # base_create_json in config.toml, which also sets DeviceRequests and
+      # NVIDIA_VISIBLE_DEVICES so Wolf does not fall back to requesting
+      # every GPU through the NVIDIA container runtime.
+      WOLF_RENDER_NODE: ${WOLF_RENDER_NODE:?run wolf-up.sh}
+      CUDA_VISIBLE_DEVICES: ${WOLF_GPU_UUID:?run wolf-up.sh}
+      # wolf issue #501: the zero-copy NVIDIA pipeline crashes on a second app launch.
+      WOLF_USE_ZERO_COPY: "FALSE"
+      WOLF_STOP_CONTAINER_ON_EXIT: "TRUE"
+      # The pulse service's socket: with PULSE_SERVER set, the image's
+      # startup.sh does not start its own PulseAudio (WOLF_EMBED_PULSE=false).
+      PULSE_SERVER: /run/user/wolf/pulse-socket
+      # Should Wolf ever fail to reach it, it would start a "WolfPulseAudio"
+      # container of its own on Docker's default bridge; this image name can
+      # never resolve (.invalid), so it starts nothing and streams go silent.
+      WOLF_PULSE_IMAGE: wolf-no-fallback.invalid/none:none
+      # Wolf's API (full control of Wolf) on a tmpfs only Wolf sees, not in
+      # the runtime volume the pulse container shares.
+      WOLF_SOCKET_PATH: /run/wolf-api/wolf.sock
+    volumes:
+      # Wolf's data volume (wolf-up.sh exports the path it checked).
+      - ${WOLF_DATA:?run wolf-up.sh}:/etc/wolf:rw
+      - /var/run/docker.sock:/var/run/docker.sock:rw
+      - /dev/:/dev/:rw
+      - /run/udev:/run/udev:rw
+      # Read-only: Wolf only reads from it.
+      - nvidia-driver-vol:/usr/nvidia:ro
+      # Its XDG_RUNTIME_DIR: PulseAudio's, the Wayland and app sockets. A
+      # fresh volume per run (`docker compose down -v` removes it).
+      - runtime:/run/user/wolf
+    tmpfs:
+      - /run/wolf-api:mode=0700
+    devices:
+      - ${WOLF_CARD:?run wolf-up.sh}
+      - ${WOLF_RENDER_NODE:?run wolf-up.sh}
+      - ${WOLF_NVIDIA_DEVICE:?run wolf-up.sh}
+      # NVENC's extra node, /dev/nvidia<the card's NVML index>: on this host
+      # another card's node (see wolf-up.sh).
+      - ${WOLF_NVENC_DEVICE:?run wolf-up.sh}
+      - /dev/nvidiactl
+      - /dev/nvidia-modeset
+      - /dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools
+      - /dev/nvidia-caps/nvidia-cap1
+      - /dev/uinput
+      - /dev/uhid
+    device_cgroup_rules:
+      - "c 13:* rmw"
+
+volumes:
+  runtime: {}
+  nvidia-driver-vol:
+    external: true

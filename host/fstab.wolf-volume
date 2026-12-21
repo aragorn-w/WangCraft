@@ -1,0 +1,8 @@
+# The Wolf lines of /etc/fstab on the host (2026-12-20). Append them, then
+# `sudo systemctl daemon-reload && sudo systemctl start mnt-fast-wolf.mount`.
+# Wolf's data (~/wolf/README.md): a fixed-size 64 GiB ext4 image on /mnt/fast,
+# so a game's files (and a broken or hostile mod) can never take more of
+# /mnt/fast than that. nofail: a missing image must not stop the boot (Wolf
+# then refuses to start). X-fstrim.notrim: the daily fstrim must not punch
+# holes in the image, which is preallocated so it never needs more later.
+/mnt/fast/wolf.img /mnt/fast/wolf ext4 loop,nofail,noatime,nodev,nosuid,X-fstrim.notrim,x-systemd.requires-mounts-for=/mnt/fast 0 0

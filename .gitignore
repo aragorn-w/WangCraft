@@ -1,0 +1,15 @@
+# Host-only values and secrets never enter this public repository: each host
+# keeps its own copies (README.md, "Host-only files").
+.env
+*.env
+!*.env.example
+secrets/
+private/
+*.secret
+*.password
+*.pem
+*.key
+*~
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,14 @@
+# /etc/systemd/system/wolfgames.slice (mirror: WangCraft repo host/wolfgames.slice).
+# Every game container Wolf starts runs in this slice (config.toml's
+# CgroupParent), so these limits hold for all of them together, however many
+# Moonlight clients are paired and playing; each game also has its own limits
+# (16 GiB, 4096 tasks, 8 CPUs). wolf-up.sh refuses to start Wolf unless this
+# slice's limits are loaded.
+[Unit]
+Description=Wolf's game containers, all together (~/wolf/README.md)
+
+[Slice]
+MemoryMax=32G
+MemorySwapMax=0
+TasksMax=8192
+CPUQuota=1600%

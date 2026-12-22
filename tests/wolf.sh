@@ -348,5 +348,45 @@ if ! python3 -I "$WOLF/wolf-check.py" firewall "$T/fw-good.json" eth9 >"$T/out" 
     ok "wolf-check firewall: a drop that names another uplink is rejected"
 else bad "wolf-check firewall: wrong uplink" "$(cat "$T/out")"; fi
 
+# 18. The game image's start script (inline in prismlauncher.Dockerfile) sets
+#     Prism's default window size to the stream's, and never stops the launch.
+sed -n "/^COPY <<'EOF' .*10-prism-window-size.sh$/,/^EOF$/p" "$WOLF/prismlauncher.Dockerfile" | sed '1d;$d' >"$T/window.sh"
+window() { # width height: runs the script as startup-app.sh does, sourced under bash -e
+    env -u XDG_DATA_HOME HOME="$T/prism" GAMESCOPE_WIDTH="$1" GAMESCOPE_HEIGHT="$2" \
+        bash -ec 'gow_log() { echo "$*"; }; source "$0"; echo launched' "$T/window.sh" 2>/dev/null
+}
+CFG=$T/prism/.local/share/PrismLauncher/prismlauncher.cfg
+rm -rf "$T/prism"; mkdir -p "$T/prism"
+out=$(window 2560 1440)
+if [ "$out" = launched ] && [ "$(cat "$CFG")" = "$(printf '%s\n' '[General]' LaunchMaximized=false MinecraftWinWidth=2560 MinecraftWinHeight=1440)" ]; then
+    ok "window size: set on Prism's first start"
+else bad "window size: first start" "out=$out $(cat "$CFG" 2>&1)"; fi
+printf '%s\n' '[General]' ConfigVersion=1.3 MinecraftWinWidth=854 LaunchMaximized=true 'JvmArgs="-Da=b"' $'Dir=caf\xe9' '' '[UI]' MinecraftWinWidth=7 >"$CFG"
+printf '%s\n' '[General]' LaunchMaximized=false MinecraftWinWidth=3024 MinecraftWinHeight=1964 ConfigVersion=1.3 'JvmArgs="-Da=b"' $'Dir=caf\xe9' '' '[UI]' MinecraftWinWidth=7 >"$T/want.cfg"
+chmod 600 "$CFG"
+ln -s prismlauncher.cfg "$CFG.new" # a fixed temporary name would write through this
+out=$(window 2560 1440; window 3024 1964)
+rm -f "$CFG.new"
+if [ "$out" = "$(printf 'launched\nlaunched')" ] && [ "$(stat -c %a "$CFG")" = 600 ] \
+    && cmp -s "$CFG" "$T/want.cfg"; then
+    ok "window size: follows each stream's resolution, other settings kept"
+else bad "window size: existing settings" "out=$out $(cat "$CFG" 2>&1)"; fi
+printf '%s\n' MinecraftWinWidth=854 Language=en MinecraftWinHeight=480 >"$CFG"
+out=$(window 2560 1440)
+if [ "$out" = launched ] && [ "$(cat "$CFG")" = "$(printf '%s\n' '[General]' LaunchMaximized=false MinecraftWinWidth=2560 MinecraftWinHeight=1440 Language=en)" ]; then
+    ok "window size: replaced in an old settings file without sections"
+else bad "window size: old settings file" "out=$out $(cat "$CFG" 2>&1)"; fi
+cp "$CFG" "$T/before.cfg"
+for why in "a bad size" "a folder it cannot write"; do
+    width=wide
+    [ "$why" = "a bad size" ] || { width=1920; chmod 500 "${CFG%/*}"; }
+    out=$(window "$width" 1080)
+    chmod 700 "${CFG%/*}"
+    if [ "$out" = "$(printf '[prism] could not set the window size\nlaunched')" ] && cmp -s "$CFG" "$T/before.cfg" \
+        && [ "$(ls -A "${CFG%/*}")" = prismlauncher.cfg ]; then
+        ok "window size: $why leaves the settings alone and the game still starts"
+    else bad "window size: $why" "out=$out"; fi
+done
+
 printf '%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

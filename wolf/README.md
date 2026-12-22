@@ -111,6 +111,19 @@ off for Moonlight from the Game Overlay (Cmd-Esc).
   as `wolf-prismlauncher:java25`, rebuilt when the Dockerfile changes. It runs
   under gamescope, not Wolf's default sway: the image's sway 1.12 aborts at once
   under Wolf on NVIDIA (gow issue #366 reports the same for sway 1.10 and later).
+  Two defaults in the image cover every Prism instance, new and modded ones
+  included, so none needs setting up by hand:
+  - **Mouse look.** Minecraft 26.4.1 brings SDL 3.4.14, whose relative mouse
+    mode is broken under XWayland: menus work, but the camera twitches and snaps
+    back. `SDL3_DYNAMIC_API` makes it use the image's SDL (3.4.20) instead. To
+    check, look for `SDL revision` in the instance's `minecraft/logs/latest.log`.
+    The game keeps its own copy only if the image's cannot load or lacks
+    functions it needs, so a later Minecraft with a newer SDL may still get the
+    image's older one: move to a newer base image then.
+  - **Window size.** Prism opens the game at 854x480, which gamescope would
+    enlarge. Before each start, a script sets Prism's default window size to the
+    stream's resolution, so the game follows Moonlight's setting. An instance
+    with its own (Settings, General, Game & Window) keeps that.
 - **What the game can reach.** Far less than Wolf (the `base_create_json` in the
   config): its own Docker network `wolf-apps` (bridge `br-wolf-apps`,
   172.31.43.0/24), which `/etc/nftables.conf` confines to the public internet

@@ -6,7 +6,8 @@
 #   - wolf.service's ExecStopPost, once wolf-up.sh has exited, in case it was
 #     killed before it could clean up. Without --supervisor it first takes the
 #     supervisor lock, so it never runs under a live wolf-up.sh, and deletes
-#     the GPU claim ~/.local/state/gpu-claims/wolf once nothing is left.
+#     the GPU claim ~/.local/state/gpu-claims/wolf once nothing is left, and
+#     after it the reservation against miners.
 # In order: every process in each game's container gets SIGTERM and up to
 # 30 s to quit while Wolf, whose compositor the game draws on, is still up;
 # then Wolf and its PulseAudio are stopped and removed with their runtime
@@ -20,6 +21,8 @@ HERE=$(dirname "$(readlink -f "$0")")
 COMPOSE=$HERE/compose.yaml
 STATE=$HOME/.local/state/wolf
 CLAIM=$HOME/.local/state/gpu-claims/wolf
+GPU_YIELD=$HOME/.local/bin/gpu-yield
+unset "${!GPU_YIELD_@}" # its test-only overrides
 
 say() { printf 'wolf-down: %s\n' "$*" >&2; }
 
@@ -118,11 +121,21 @@ while :; do
     "("* | "volume "*) ;;
     *) dk rm -f -v $left >/dev/null 2>&1 || true ;;
     esac
-    sleep 1
+    # Without wolf-up.sh's lock descriptors (see its watch).
+    sleep 1 5>&- 6>&- 7>&- 8>&- 9>&-
 done
 
-if [ "$supervisor" = 0 ] && ! rm -f -- "$CLAIM"; then
+[ "$supervisor" = 0 ] || exit 0
+rc=0
+if ! rm -f -- "$CLAIM"; then
     say "cannot delete $CLAIM: llm-start stays blocked until it is gone"
-    exit 1
+    rc=1
 fi
-exit 0
+# The same for the reservation against miners (wolf-up.sh). Only a
+# gpu-yield that surely does not exist (no miner service here) is skipped.
+if [[ $(LC_ALL=C stat -- "$GPU_YIELD" 2>&1) != *": No such file or directory" ]] \
+    && ! "$GPU_YIELD" --release wolf; then
+    say "Wolf's cards may still be reserved against mining: run ~/wolf/wolf-down.sh"
+    rc=1
+fi
+exit "$rc"

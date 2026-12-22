@@ -83,6 +83,14 @@ off for Moonlight from the Game Overlay (Cmd-Esc).
   a stream. Wolf uses one card, named by UUID in the host's untracked
   `~/.config/wangcraft/wolf.env` (copy `wolf.env.example`; `nvidia-smi -L`
   lists the UUIDs): here a card neither ComfyUI instance uses. Its device nodes are found from the UUID at every start.
+- **Miners step aside.** Only for a host that also runs
+  [WangCoin](https://github.com/aragorn-w/WangCoin), which mines on idle cards;
+  without it nothing here happens. Before Wolf starts, the supervisor has the
+  host's `~/.local/bin/gpu-yield` stop the miners on the streaming card and on
+  the card behind `/dev/nvidia<index>` (next item), and keeps both reserved. If
+  a miner is not gone within 10 s, the start fails with the reason. Like the
+  GPU claim, the reservation goes only once no Wolf container is left; if that
+  release fails, `~/wolf/wolf-down.sh` repeats it.
 - **Which devices.** The game's container gets only the streaming card's nodes
   (its `/dev/nvidia<minor>`, DRM card and render node, and the shared control
   nodes): measured, Vulkan there lists that RTX 3090 and llvmpipe only. Wolf's

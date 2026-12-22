@@ -8,7 +8,8 @@
 #      its exclusive half, so it waits while Wolf runs, and Wolf waits for an
 #      install in progress),
 #   2. removes whatever a previous run left behind (wolf-down.sh),
-#   3. finds the streaming card's device nodes from its UUID,
+#   3. finds the streaming card's device nodes from its UUID and, on a host with
+#      the miner service (CARD_LOCKS below), takes the cards behind them from it,
 #   4. makes sure the NVIDIA driver volume matches the loaded kernel module and
 #      the driver Dockerfile, rebuilding it otherwise,
 #   5. builds the Minecraft app image if its Dockerfile changed,
@@ -49,6 +50,12 @@ CONTEXT=$STATE/empty-context
 OWNER_LOCK=$HOME/.local/state/gpu-owner.lock
 # The same file gpu-job uses.
 MAINT_LOCK=${GPU_JOB_LOCK:-$HOME/.local/state/nightly-upgrade/gpu-maintenance.lock}
+# The host's miner service, if installed: one lock file per card (named by its
+# device minor), and the host's helper that stops a miner and waits until it is
+# gone. Without those files nothing below about it happens.
+CARD_LOCKS=/var/lib/wangcoin/cards
+GPU_YIELD=$HOME/.local/bin/gpu-yield
+unset "${!GPU_YIELD_@}" # its test-only overrides
 # The streaming card, by UUID (bus numbers and device minors can change; the
 # UUID does not). From the host's untracked ~/.config/wangcraft/wolf.env
 # (wolf.env.example here), which wolf.service reads.
@@ -88,7 +95,7 @@ stop_point() {
 # otherwise hold the locks for up to half a second after this script exits.
 watch() {
     while [ "$stop_requested" = 0 ] && kill -0 "$1" 2>/dev/null; do
-        sleep 0.5 7>&- 8>&- 9>&- &
+        sleep 0.5 5>&- 6>&- 7>&- 8>&- 9>&- &
         wait $! 2>/dev/null || true
     done
 }
@@ -106,7 +113,7 @@ bg() {
         kill -TERM "$pid" 2>/dev/null || true
         for _ in $(seq 20); do
             kill -0 "$pid" 2>/dev/null || break
-            sleep 0.5 7>&- 8>&- 9>&-
+            sleep 0.5 5>&- 6>&- 7>&- 8>&- 9>&-
         done
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -114,6 +121,28 @@ bg() {
     fi
     wait "$pid" || rc=$?
     return "$rc"
+}
+
+# reserve_cards N M: no miner on the cards behind /dev/nvidia<N> and <M>.
+# This shell opens their lock files (fds 5 and 6) and so holds them until it
+# exits; gpu-yield stops the miners, waits (10 s at most), locks the files and
+# leaves a registration named wolf that outlives this script, as the claim
+# does: it is removed only after a cleanup verified that no container is left.
+# A card without a lock file is not one the miners use. If the files cannot be
+# listed for any reason but a missing folder (no miner service here), or one
+# cannot be opened, Wolf does not start.
+reserve_cards() {
+    local names fds=
+    if ! names=$(LC_ALL=C ls -A --quoting-style=literal -- "$CARD_LOCKS" 2>&1); then
+        [[ $names != *": No such file or directory" ]] || return 0
+        die "cannot tell whether miners use the cards: $names"
+    fi
+    names=$'\n'$names$'\n'
+    if [[ $names == *$'\n'"$1"$'\n'* ]]; then exec 5<"$CARD_LOCKS/$1"; fds=5; fi
+    if [[ $names == *$'\n'"$2"$'\n'* ]]; then exec 6<"$CARD_LOCKS/$2"; fds=${fds:+$fds,}6; fi
+    [ -n "$fds" ] || return 0
+    log "taking the cards from the miners, if any run there"
+    bg "$GPU_YIELD" --fds "$fds" --sticky wolf || die "the cards could not be taken from the miners (above)"
 }
 
 # The EXIT trap, set once the locks are held: the cleanup runs on every exit
@@ -129,7 +158,7 @@ on_exit() {
         # after the sweep above and exited: end it (SIGKILL after 15 s), then
         # sweep again.
         kill -TERM "$compose_pid" 2>/dev/null || true
-        for _ in $(seq 30); do kill -0 "$compose_pid" 2>/dev/null || break; sleep 0.5; done
+        for _ in $(seq 30); do kill -0 "$compose_pid" 2>/dev/null || break; sleep 0.5 5>&- 6>&- 7>&- 8>&- 9>&-; done
         kill -KILL "$compose_pid" 2>/dev/null || true
         wait "$compose_pid" 2>/dev/null || true
         down_rc=0
@@ -138,6 +167,14 @@ on_exit() {
     if [ "$down_rc" -eq 0 ]; then
         if ! rm -f -- "$CLAIM"; then
             echo "wolf-up: cannot delete $CLAIM: llm-start stays blocked until it is gone" >&2
+            [ "$rc" -ne 0 ] || rc=1
+        fi
+        # Only now may a miner use the cards again. Also after a start that
+        # reserved nothing: a killed run may have left its reservation.
+        # (Only a gpu-yield that surely does not exist is skipped.)
+        if [[ $(LC_ALL=C stat -- "$GPU_YIELD" 2>&1) != *": No such file or directory" ]] \
+            && ! "$GPU_YIELD" --release wolf; then
+            echo "wolf-up: Wolf's cards may still be reserved against mining: run ~/wolf/wolf-down.sh" >&2
             [ "$rc" -ne 0 ] || rc=1
         fi
     else
@@ -223,6 +260,8 @@ main() {
         [ -c "$node" ] || die "$node is not a character device"
     done
     log "GPU $WOLF_GPU_UUID at $pci: $WOLF_NVIDIA_DEVICE (NVENC also $WOLF_NVENC_DEVICE) $WOLF_CARD $WOLF_RENDER_NODE"
+
+    reserve_cards "$minor" "$index"
 
     # All of compose's output is read before it is cut: with a reader that
     # stops early (head), docker compose exits 255 when its next write meets

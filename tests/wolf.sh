@@ -47,6 +47,7 @@ volume)
 compose)
     case " $* " in
     *" up "*) [ -n "${FAKE_UP_SECONDS:-}" ] && exec sleep "$FAKE_UP_SECONDS" ;;
+    *" config "*) [ -n "${FAKE_CONFIG_SECONDS:-}" ] && exec sleep "$FAKE_CONFIG_SECONDS" ;;
     esac ;;
 inspect) echo "/WolfMinecraft_1" ;;
 esac
@@ -213,6 +214,212 @@ chmod u+w "$T/home/.local/state/gpu-claims"
 if [ "$rc1" = 0 ] && [ "$kept" = 0 ] && [ "$rc2" = 0 ] && [ "$rc3" = 1 ] && [[ $out3 == *"cannot delete"* ]]; then
     ok "GPU claim: kept by --supervisor, deleted by ExecStopPost, undeletable claim fails it"
 else bad "GPU claim handling" "rc1=$rc1 kept=$kept rc2=$rc2 rc3=$rc3 out3=$out3"; fi
+
+# 12b. The reservation against miners goes when the claim does: once a cleanup
+#      has verified that no container is left, by ExecStopPost or by the
+#      supervisor (not by --supervisor itself), after trying to delete the
+#      claim. It is kept while a container is left.
+yield_setup() {
+    setup
+    rm -f "$T/yield"
+    mkdir -p "$T/home/.local/bin"
+    printf '%s\n' '#!/bin/sh' "[ -e \"\$HOME/$CLAIM_REL\" ] && claim=kept || claim=gone" \
+        'echo "$* claim=$claim${GPU_YIELD_STATE:+ OVERRIDE}" >>"$FAKE/yield"' 'exit "${YIELD_RC:-0}"' >"$T/home/.local/bin/gpu-yield"
+    chmod +x "$T/home/.local/bin/gpu-yield"
+}
+yields() { cat "$T/yield" 2>/dev/null; }
+yield_setup
+hold_claim
+out=$(run_down 2>&1); rc1=$?; by_down=$(yields)
+[ -e "$T/home/$CLAIM_REL" ]; kept=$?
+out=$(run_stoppost GPU_YIELD_STATE=/nonexistent 2>&1); rc2=$?; by_stoppost=$(yields)
+yield_setup
+out2=$(run_up FAKE_DOCKER_DOWN=1 GPU_YIELD_STATE=/nonexistent 2>&1); by_up=$(yields)
+want="--release wolf claim=gone"
+if [ "$rc1" = 0 ] && [ "$kept" = 0 ] && [ -z "$by_down" ] && [ "$rc2" = 0 ] \
+    && [ "$by_stoppost" = "$want" ] && [ "$by_up" = "$want" ]; then
+    ok "miner reservation: released after the claim, by ExecStopPost and by the supervisor"
+else bad "miner reservation after a clean stop" "rc=$rc1,$rc2 kept=$kept down=[$by_down] stoppost=[$by_stoppost] up=[$by_up] out=$out $out2"; fi
+yield_setup
+hold_claim
+echo stuck1 >"$T/ps-$(key label=wangcraft.wolf=app)"
+out=$(run_stoppost FAKE_STICKY=1 WOLF_DOWN_BUDGET=2 2>&1); rc1=$?
+out2=$(run_up FAKE_STICKY=1 WOLF_DOWN_BUDGET=2 2>&1); rc2=$?
+if [ "$rc1" != 0 ] && [ "$rc2" != 0 ] && [ -z "$(yields)" ]; then
+    ok "miner reservation: kept while a container is left"
+else bad "miner reservation with a stuck container" "rc=$rc1,$rc2 yields=[$(yields)] out=$out $out2"; fi
+yield_setup
+hold_claim
+out=$(run_stoppost YIELD_RC=76 2>&1); rc1=$?
+[ -e "$T/home/$CLAIM_REL" ]; kept=$?
+hold_claim
+: >"$T/yield"
+chmod a-w "$T/home/.local/state/gpu-claims"
+out2=$(run_stoppost 2>&1); rc2=$?
+chmod u+w "$T/home/.local/state/gpu-claims"
+chmod a-x "$T/home/.local/bin/gpu-yield"
+run_stoppost >/dev/null 2>&1 & wait $!; rc3=$?
+chmod a-x "$T/home/.local/bin"
+run_stoppost >/dev/null 2>&1 & wait $!; rc4=$?
+chmod u+x "$T/home/.local/bin"
+ln -sf /nonexistent/gpu-yield "$T/home/.local/bin/gpu-yield"
+run_stoppost >/dev/null 2>&1 & wait $!; rc5=$?
+if [ "$rc1" = 1 ] && [ "$rc3" = 1 ] && [ "$rc4" = 1 ] && [ "$rc5" = 1 ] && [ "$kept" = 1 ] && [[ $out == *"may still be reserved"* ]] \
+    && [ "$rc2" = 1 ] && [ "$(yields)" = "--release wolf claim=kept" ]; then
+    ok "miner reservation: a failed release, or a gpu-yield that cannot run, fails the cleanup; an undeletable claim does not stop the release"
+else bad "miner reservation: failures" "rc=$rc1,$rc2,$rc3,$rc4,$rc5 kept=$kept yields=[$(yields)] out=$out $out2"; fi
+
+# 12c. reserve_cards itself: wolf-up.sh without its last line (main "$@"), then
+#      one call, with the lock files in a temporary folder. The stand-in
+#      gpu-yield locks what it is given, as the real one does.
+reserve() { # N M: rc in $rc, output in $out, the stand-in's calls in $T/yield
+    out=$(env -i $(fake_env) WOLF_GPU_UUID=GPU-00000000-0000-0000-0000-000000000000 YIELD_RC="${YIELD_RC:-0}" \
+        bash -c "$(sed '$d' "$WOLF/wolf-up.sh")
+            CARD_LOCKS=$T/var/wangcoin/cards
+            reserve_cards $1 $2
+            for m in $1 $2; do flock -n -x $T/var/wangcoin/cards/\$m true && echo \$m free || echo \$m held; done" wolf-up 2>&1); rc=$?
+}
+reserve_setup() { # MINOR...: the cards that have a lock file
+    setup
+    rm -rf "$T/yield" "$T/var"
+    mkdir -p "$T/home/.local/bin" "$T/var"
+    cat >"$T/home/.local/bin/gpu-yield" <<'EOF'
+#!/usr/bin/env bash
+files=
+for fd in ${2//,/ }; do flock -n -s "$fd" || exit 9; files+=" $(basename "$(readlink "/proc/self/fd/$fd")")"; done
+echo "$*:$files" >>"$FAKE/yield"
+[ -z "${YIELD_SECONDS:-}" ] || exec /usr/bin/sleep "$YIELD_SECONDS"
+exit "$YIELD_RC"
+EOF
+    chmod +x "$T/home/.local/bin/gpu-yield"
+    [ $# -eq 0 ] || mkdir -p "$T/var/wangcoin/cards"
+    for m; do : >"$T/var/wangcoin/cards/$m"; done
+}
+reserve_setup
+reserve 3 1
+if [ "$rc" = 0 ] && [ -z "$(yields)" ]; then ok "miners: no miner service, nothing to reserve"
+else bad "miners: no miner service" "rc=$rc yields=[$(yields)] out=$out"; fi
+reserve_setup 0 1 2 3
+reserve 3 1
+if [ "$rc" = 0 ] && [ "$(yields)" = "--fds 5,6 --sticky wolf: 3 1" ] && [[ $out == *"3 held"*"1 held" ]]; then
+    ok "miners: both cards reserved, and held after gpu-yield has ended"
+else bad "miners: both cards" "rc=$rc yields=[$(yields)] out=$out"; fi
+reserve_setup 1
+reserve 3 1; one=$(yields); rc1=$rc
+reserve_setup 3
+reserve 3 3
+if [ "$rc1" = 0 ] && [ "$one" = "--fds 6 --sticky wolf: 1" ] && [ "$rc" = 0 ] && [ "$(yields)" = "--fds 5,6 --sticky wolf: 3 3" ]; then
+    ok "miners: a card without a lock file is skipped; one card in both roles works"
+else bad "miners: one lock file" "rc=$rc1,$rc one=[$one] same=[$(yields)] out=$out"; fi
+reserve_setup 1 3
+YIELD_RC=76 reserve 3 1; rc1=$rc out1=$out
+rm "$T/yield"
+chmod a-r "$T/var/wangcoin/cards/3"
+reserve 3 1; rc2=$rc out2=$out
+chmod u+r "$T/var/wangcoin/cards/3"
+chmod a-x "$T/var/wangcoin"
+reserve 3 1; rc3=$rc out3=$out
+chmod u+x "$T/var/wangcoin"
+called=$(yields)
+rm "$T/home/.local/bin/gpu-yield"
+reserve 3 1; rc4=$rc out4=$out
+if [ "$rc1,$rc2,$rc3,$rc4" = 1,1,1,1 ] && [ -z "$called" ] \
+    && [[ $out1 == *"could not be taken"* ]] && [[ $out2 == *"ermission denied"* ]] \
+    && [[ $out3 == *"cannot tell whether miners"* ]] && [[ $out4 == *"could not be taken"* ]]; then
+    ok "miners: a miner that stays, an unreadable lock file or folder, no gpu-yield: each stops the start"
+else bad "miners: refusals" "rc=$rc1,$rc2,$rc3,$rc4 called=[$called] out1=$out1 out2=$out2 out3=$out3 out4=$out4"; fi
+
+# 12d. The supervisor's whole start up to compose's first answer (the fake
+#      docker names no image, which ends it), with one simulated card (minor 3,
+#      index 1): both cards are reserved before Docker is asked for anything
+#      but the first cleanup, and every way out releases them.
+start_setup() {
+    reserve_setup 0 1 2 3
+    : >"$T/yield"
+    mkdir -p "$T/gpus/0000:0a:00.0" "$T/pci/0000:0a:00.0/drm/card9" "$T/pci/0000:0a:00.0/drm/renderD199"
+    printf 'Device Minor: \t 3\n' >"$T/gpus/0000:0a:00.0/information"
+    printf '%s\n' '#!/bin/sh' 'case "$*" in *pci.bus_id*) echo 00000000:0A:00.0 ;; *index*) echo 1 ;; esac' >"$T/bin/nvidia-smi"
+    printf '#!/bin/sh\nexit 0\n' >"$T/bin/mountpoint"
+    chmod +x "$T/bin/mountpoint"
+    # A sleep that polls must not have the cards' descriptors.
+    rm -f "$T/leak" "$T/registered"
+    printf '%s\n' '#!/bin/bash' '[ ! -e /proc/$$/fd/5 ] && [ ! -e /proc/$$/fd/6 ] || echo "$*" >>"$FAKE/leak"' \
+        'echo polled >>"$FAKE/slept"' 'exec /usr/bin/sleep "$@"' >"$T/bin/sleep"
+    rm -f "$T/slept"
+    chmod +x "$T/bin/sleep"
+    # The stand-in also logs to the fake docker's list, for the order, and
+    # keeps a registration, a file, from --sticky to a --release that works.
+    sed -i -e '2i echo "gpu-yield $*" >>"$FAKE/calls"' \
+        -e '2i case "$*" in *"--sticky wolf") : >"$FAKE/registered" ;; "--release wolf") [ -n "${RELEASE_RC#0}" ] || rm -f "$FAKE/registered" ;; esac' \
+        -e '2i if [ "$1" = --release ]; then [ ! -e "$HOME/.local/state/gpu-claims/wolf" ] || echo "claim still there" >>"$FAKE/calls"; exit "${RELEASE_RC:-0}"; fi' \
+        "$T/home/.local/bin/gpu-yield"
+    sed -e "s#^CARD_LOCKS=.*#CARD_LOCKS=$T/var/wangcoin/cards#" -e "s#/proc/driver/nvidia/gpus#$T/gpus#" \
+        -e "s#/sys/bus/pci/devices#$T/pci#" -e 's#\[ -d /mnt/fast \]#true#' -e 's#\[ -c "$node" \]#true#' \
+        "$WOLF/wolf-up.sh" >"$T/wolf-up.sh"
+    if grep -qE '/var/lib/wangcoin|/proc/driver|/sys/bus/pci' "$T/wolf-up.sh"; then
+        bad "simulated start: a real path is left, not run"; exit 1
+    fi
+}
+# $0 stays the real script, which finds wolf-down.sh and compose.yaml beside it.
+run_start() {
+    exec env -i $(fake_env) WOLF_GPU_UUID=GPU-00000000-0000-0000-0000-000000000000 YIELD_RC=0 "$@" \
+        bash -c "$(cat "$T/wolf-up.sh")" "$WOLF/wolf-up.sh"
+}
+# What the reservation and the claim did, and every Docker call that is not one
+# of the cleanup's or a mere question.
+steps() {
+    grep -vE '^docker (info|ps|rm|stop|exec|inspect|volume ls|compose .* down) ?' "$T/calls" \
+        | sed 's/^docker compose .* config --images$/config --images/' | tr '\n' ';'
+}
+take="gpu-yield --fds 5,6 --sticky wolf;" free="gpu-yield --release wolf;"
+start_setup
+out=$(run_start QUOTING_STYLE=shell-always 2>&1); rc=$? # which ls would obey
+if [ "$rc" = 1 ] && [[ $out == *"no Wolf image"* ]] && [ "$(yields)" = "--fds 5,6 --sticky wolf: 3 1" ] \
+    && [ "$(steps)" = "${take}config --images;$free" ]; then
+    ok "start: both cards reserved before compose is used, released after the claim"
+else bad "start with miners" "rc=$rc steps=[$(steps)] yields=[$(yields)] out=$out"; fi
+start_setup
+out=$(run_start YIELD_RC=76 2>&1); rc=$?
+if [ "$rc" = 1 ] && [[ $out == *"could not be taken"* ]] && [ "$(steps)" = "$take$free" ] && [ ! -e "$T/home/$CLAIM_REL" ]; then
+    ok "start: a miner that stays ends it before compose is used"
+else bad "start with a miner that stays" "rc=$rc steps=[$(steps)] out=$out"; fi
+for want in 0 1; do # the release works, or fails
+    start_setup
+    start=$SECONDS
+    run_start YIELD_SECONDS=30 RELEASE_RC=$((want * 76)) >"$T/out" 2>&1 &
+    p=$!
+    for _ in $(seq 100); do [ -s "$T/yield" ] && [ -s "$T/slept" ] && break; sleep 0.1; done
+    [ -s "$T/yield" ] && [ -s "$T/slept" ]; waited=$?
+    kill -TERM "$p"
+    wait "$p"; rc=$?
+    took=$((SECONDS - start))
+    [ -e "$T/registered" ] && left=1 || left=0 # only a failed release leaves it
+    run_stoppost >/dev/null 2>&1 & wait $! # as systemd does next
+    [ -e "$T/registered" ] && left+=1 || left+=0
+    sed -i '$d' "$T/calls" # that second release
+    if [ "$rc" = "$want" ] && [ "$took" -le 12 ] && [ "$waited" = 0 ] && [ "$left" = "${want}0" ] && [ ! -e "$T/leak" ] && [ "$(steps)" = "$take$free" ] && [ ! -e "$T/home/$CLAIM_REL" ] \
+        && flock -n -x "$T/var/wangcoin/cards/3" true && flock -n -x "$T/var/wangcoin/cards/1" true; then
+        ok "start: a stop request during the wait cleans up and frees both cards (status $want: release $([ "$want" = 0 ] && echo works || echo "fails, ExecStopPost repeats it"))"
+    else bad "stop during the wait" "rc=$rc want=$want took=${took}s waited=$waited left=$left leak=[$(cat "$T/leak" 2>/dev/null)] steps=[$(steps)] out=$(cat "$T/out")"; fi
+done
+# Killed outright after it reserved the cards: the locks are gone with it, the
+# registration and the claim are not, until ExecStopPost has seen every
+# container gone.
+start_setup
+run_start FAKE_CONFIG_SECONDS=5 >"$T/out" 2>&1 &
+p=$!
+for _ in $(seq 100); do grep -q 'config --images' "$T/calls" && break; sleep 0.1; done
+kill -KILL "$p"
+wait "$p" 2>/dev/null; rc=$?
+[ -e "$T/registered" ] && [ -e "$T/home/$CLAIM_REL" ]; after_kill=$?
+for _ in $(seq 100); do flock -n "$T/home/.local/state/wolf/supervisor.lock" true && break; sleep 0.1; done # the fake docker had it too
+echo stuck1 >"$T/ps-$(key label=wangcraft.wolf=app)"
+out=$(run_stoppost FAKE_STICKY=1 WOLF_DOWN_BUDGET=2 2>&1); rc1=$?
+[ -e "$T/registered" ] && [ -e "$T/home/$CLAIM_REL" ]; after_stuck=$?
+out2=$(run_stoppost 2>&1); rc2=$?
+if [ "$rc,$after_kill,$rc1,$after_stuck,$rc2" = 137,0,1,0,0 ] && [ ! -e "$T/registered" ] && [ ! -e "$T/home/$CLAIM_REL" ]; then
+    ok "killed supervisor: the reservation outlives it and a failed cleanup, and goes with a verified one"
+else bad "killed supervisor" "rc=$rc,$after_kill,$rc1,$after_stuck,$rc2 steps=[$(steps)] out=$out $out2 $(cat "$T/out")"; fi
 
 # 13. A runtime volume left by a forced removal is removed and verified gone.
 setup

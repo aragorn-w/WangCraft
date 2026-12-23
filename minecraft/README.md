@@ -178,9 +178,17 @@ After a change, and after any change to `compose.yaml`, `mc-stack up -d
 
 ## Backups
 
-Every 24 h whether or not anyone played, starting 10 minutes after the backup
+Every 24 h whether or not anyone played, starting 7.5 minutes after the backup
 container starts; mc-backup prunes by count (newest 7 `*.tar.zst`), never by
-age. `backup-guard.sh` runs in the container before each backup
+age. (7.5 minutes, not 5 or 10: the server writes `world/level.dat` every 5
+minutes from the moment it is ready, also while saving is paused, and an
+archive that was read across that write ends up as `*.damaged`, below, with
+the next try a day later. The two containers start together after a reboot and
+after the weekly update, so the first capture has to fall between two of those
+writes. If one is set aside for that reason all the same,
+`mc-stack up -d --force-recreate --no-deps backup` brings a new capture 7.5
+minutes later; while the newest `*.tar.zst` is less than two hours old, the
+container restarts every 7.5 minutes instead and captures once it is.) `backup-guard.sh` runs in the container before each backup
 (`PRE_SAVE_ALL_SCRIPT_FILE`) and again after it, before the prune
 (`POST_BACKUP_SCRIPT_FILE`); its header has the details. In short:
 - It never deletes an archive it could have misjudged. A suspect archive is
@@ -202,7 +210,7 @@ age. `backup-guard.sh` runs in the container before each backup
   cannot tell the new archive apart) creates `/backups/.retention-hold` and
   stops mc-backup before it prunes; while that file exists backups pause
   entirely (no new capture, nothing deleted, no pruning; the backup container
-  restarts every 10 minutes saying so). To resume: read why
+  restarts every 7.5 minutes saying so). To resume: read why
   (`sudo cat /mnt/fast/minecraft/vol/backups/.retention-hold`), check the
   newest archives (`sudo ls -la --time-style=full-iso /mnt/fast/minecraft/vol/backups/`;
   quarantine a doubtful one by hand with

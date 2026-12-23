@@ -250,7 +250,18 @@ services:
       BACKUP_METHOD: tar
       TAR_COMPRESS_METHOD: zstd
       BACKUP_NAME: world
-      INITIAL_DELAY: 10m
+      # Not a multiple of 5 minutes. The server writes world/level.dat every
+      # 5 minutes from the moment it is ready (bukkit.yml, ticks-per.autosave),
+      # also while saving is paused for a backup, and an archive that was read
+      # across that write is set aside by backup-guard.sh (tar ends with 1,
+      # "file changed as we read it"). The server and this container start
+      # together after a reboot and after the weekly update, and the server is
+      # ready some 15 s after its start: its writes come about 315 s and 615 s
+      # after the start, and with a delay of 10 minutes the first capture met
+      # the second. A capture that begins after 450 s is more than two minutes
+      # from either. (One number: the image passes this to sleep unquoted,
+      # which takes 450s, not 7m30s.)
+      INITIAL_DELAY: 450s
       BACKUP_INTERVAL: 24h
       # A recovery point every day, played or not (an idle day's archive is
       # cheap, and pausing could skip a short session entirely).

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -232,6 +233,14 @@ class Case(unittest.TestCase):
         self.assertIn(
             "MODRINTH_PROJECTS=", (ROOT / "minecraft/plugins.conf").read_text()
         )
+
+    def test_the_first_backup_does_not_fall_on_the_server_s_own_save(self):
+        # The server writes level.dat every 300 s from the moment it is ready,
+        # some 15 s after its start, and both containers start together: the
+        # delay decides where the first capture falls between two writes.
+        text = (ROOT / "minecraft/compose.yaml").read_text()
+        (delay,) = re.findall(r"^      INITIAL_DELAY: (\d+)s$", text, re.MULTILINE)
+        self.assertTrue(90 <= int(delay) % 300 <= 210, delay)
 
     def test_a_move_to_another_minecraft_version_is_not_recorded(self):
         self.configured = "26.4.1"

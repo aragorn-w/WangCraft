@@ -3,11 +3,13 @@
 A Minecraft Java Edition server for the owner (their Java profile is
 `MC_OWNER` in `~/minecraft/.env`) and up to about 14 friends. Set up
 2026-12-11. Kept in the WangCraft repository (`minecraft/`: this README,
-`compose.yaml`, `backup-guard.sh`, `pre-backup-check.sh`, `update.sh`,
-`restore.sh`;
+`compose.yaml`, `plugins.conf`, `backup-guard.sh`, `pre-backup-check.sh`,
+`update.sh` with its helpers `pins.py`, `agent-update.py` and
+`version-notice.py`, `restore.sh`;
 `~/minecraft` links to it); everything stateful lives in
 `/mnt/fast/minecraft/`, and host-only values in `~/minecraft/.env`
-(`env.example`).
+(`env.example`). `~/minecraft/held-back.env` exists only while an update is
+held back ("Updates"); it is not in the repository either.
 
 ## How players join
 
@@ -59,16 +61,17 @@ flock "${XDG_STATE_HOME:-$HOME/.local/state}/minecraft/maintenance.lock" docker 
 
 Every start of the server (a restart, a restore, a reboot, the weekly update)
 downloads the newest Paper build for `VERSION` and the newest ViaVersion and
-Chunky. To keep exactly the current versions across starts, pin them as
-described under "Updates" (rollback).
+Chunky, unless `./held-back.env` exists: then every start installs the
+versions that file names ("Updates", the step back). To pin a plugin yourself,
+give its entry in `./plugins.conf` a version (`project:version-id`).
 
 ## Layout
 
 | Container | Image | Role |
 |---|---|---|
 | `minecraft-netns` | `registry.k8s.io/pause:3.10` (digest pinned) | Owns the shared network namespace on bridge `br-minecraft` (172.31.42.0/24). |
-| `minecraft` | `itzg/minecraft-server:java25` | Paper 26.3 (newest stable Paper), 8 GiB heap, plugins ViaVersion and Chunky from Modrinth. `SERVER_IP=127.0.0.1`: the game port (25565) and RCON (25575) listen on the namespace's loopback only, not on the bridge; nothing is published on any host interface. |
-| `minecraft-playit` | `ghcr.io/playit-cloud/playit-agent:2.1.0` (digest pinned) | The playit.gg agent (self-managed). Outbound connections only. Runs `playitd` directly with `--secret-path` (the image's entrypoint would put the key on the command line). |
+| `minecraft` | `itzg/minecraft-server:java25` | Paper 26.3 (newest stable Paper), 8 GiB heap, plugins ViaVersion and Chunky from Modrinth (`plugins.conf`). `SERVER_IP=127.0.0.1`: the game port (25565) and RCON (25575) listen on the namespace's loopback only, not on the bridge; nothing is published on any host interface. |
+| `minecraft-playit` | `ghcr.io/playit-cloud/playit-agent` by digest: 2.1.0, or the newer release `agent-update.py` has put into `.env` | The playit.gg agent (self-managed). Outbound connections only. Runs `playitd` directly with `--secret-path` (the image's entrypoint would put the key on the command line). |
 | `minecraft-backup` | `itzg/mc-backup:latest` | `world-YYYYMMDD-HHMMSS.tar.zst` of `/data` every 24 h, newest 7 kept, guarded by `backup-guard.sh`. |
 
 All four run as the system user `minecraft` (its uid and gid from `~/minecraft/.env`,
@@ -359,44 +362,144 @@ Tested 2026-12-11 with real archives (about 18 s each) and with damaged ones
 ## Updates
 
 `~/.config/systemd/user/minecraft-update.timer` (Mondays 05:15 Pacific, user
-lingering is on) runs `minecraft-update.service`, which runs `~/minecraft/update.sh`.
-When the server is running and healthy and no restore holds the lock, it
-records the running versions (refusing to update if the record is incomplete),
-pulls `itzg/minecraft-server:java25` and `itzg/mc-backup:latest`,
-rechecks that the server is still running, force-recreates those two
-containers, waits up to 10 minutes for the server to report healthy and the
-backup container to be running (mc-backup has no health check, so its first
-backup, 10 minutes later, is not part of this), then records the versions
-again. The server downloads the newest Paper build for its
-`VERSION` and the newest ViaVersion and Chunky at every start, so this also
-picks those up. Players online are kicked for about a minute. A run whose
-server does not come back healthy shows as failed in
-`systemctl --user status minecraft-update`. Every run that fails also tells the
-owner, through `~/.local/bin/host-alert` if the host has it: what happened,
-whether friends can still join, and what to do. A run that skips (the server
-is stopped, a restore is running) or succeeds says nothing.
+lingering is on) runs `minecraft-update.service`, which runs
+`~/minecraft/update.sh`. Players online are kicked for about a minute. A run
+that skips (the server is stopped, a restore is running) says nothing. A run
+that goes well says only what the owner should know: that the world has no
+fresh backup, that a plugin fails to load already, that the playit agent was
+updated, that a newer Minecraft version is stable. Every run that fails tells
+the owner what happened, how the server is at that moment, and what to do. All
+of it goes through `~/.local/bin/host-alert`, if the host has it.
 
-Rollback: `~/.local/state/minecraft/versions.log` has, before and after each
-update, both containers' image digests, the Paper build and the plugin files.
-To go back, set in `compose.yaml` (in the checkout) the old image
-(`image: itzg/minecraft-server@sha256:<digest>`, likewise for mc-backup),
-`PAPER_BUILD: "<build>"`, and pinned plugins in `MODRINTH_PROJECTS` such as
-`viaversion:5.13.0` and `chunky:1.5.66` (Modrinth version numbers, from the jar
-names in the log); then `mc-stack up -d minecraft backup`, and commit.
-Remove the pins once a fixed version is out. (A pinned ViaVersion stops
-following new client versions.) A rollback has not been rehearsed; the pin
-syntax is itzg's documented `MODRINTH_PROJECTS` "project:version" and
-`PAPER_BUILD`.
+**What a run does.** With the server running and healthy and no restore holding
+the lock:
 
-By hand:
-- **New Minecraft version:** when Paper marks it stable
-  (<https://fill.papermc.io/v3/projects/paper>), set `VERSION` in `compose.yaml`
-  (in the checkout), `mc-stack up -d minecraft`, and commit. Take a backup
-  first; worlds cannot be moved back to an older version.
-- **playit agent:** pinned because 1.0.10 broke IPv4-only hosts (playit-agent
-  #194; the host has an IPv6 address but no IPv6 route, and 2.1.0 logs one IPv6
-  "Network unreachable" error at start, then connects over IPv4). Test a new
-  version before moving the digest.
+1. It looks whether the world has a checked backup from the last two days, and
+   says so if not (the update goes on).
+2. It notes what runs: for people in `~/.local/state/minecraft/versions.log`
+   (both images, the Paper build, the plugin files), and for a step back in
+   `next.json` beside it (`./pins.py`: the two images, the Paper build, every
+   plugin jar with its sha512, and for each plugin the server was started with
+   the Modrinth version that is that jar). Without that record there is no
+   update. It becomes `before.json` at the moment the run restarts the server,
+   so `before.json` is always what ran before the last update that was really
+   made. It also refuses when `compose.yaml` sets another Minecraft version
+   than the server runs: that move is made by hand (below).
+3. It pulls `itzg/minecraft-server:java25` and `itzg/mc-backup:latest`, gives
+   the two images that still run a name of their own
+   (`<repository>:wangcraft-next`, so that nothing prunes them), and recreates
+   the two containers; then `<repository>:wangcraft-before` follows, the name
+   of the images `before.json` goes back to. The server downloads the newest
+   Paper build for its `VERSION` and the newest release of each plugin at
+   every start, so this picks those up too.
+4. It judges the result by the server itself: running, healthy within 10
+   minutes (it looks every 5 seconds; compose's own `--wait` is not used,
+   because the image calls a slow start unhealthy after about three minutes),
+   no plugin that fails to load according to its log and did not fail before
+   the update (one that failed already before is said once), and the backup
+   container alive.
+5. After a good update it runs `./agent-update.py` and `./version-notice.py`
+   (below), and looks at the server once more.
+
+A message that does not get out is kept (`update-unsent` in the state folder)
+and sent first by the next run, with its day.
+
+A run that is cut off (the unit's time limit, a reboot) leaves a mark
+(`~/.local/state/minecraft/update-pending`), and the next run takes it up
+before anything else. Cut off during the download: the image names are pointed
+back at what runs. During the update: the server it left is judged, and put
+back if it does not pass. During a step back: the step back is done again. If
+the server does not run by then, the run does not start it (it may have been
+stopped on purpose): the owner hears it once, and the first run that finds the
+server running judges it. A run that ends between its download and its restart
+(the download failed, the server was stopped meanwhile) also points the image
+names back, so that a restart by hand does not take newer images than the
+ones that run.
+
+**The step back.** If the server does not pass, the run puts it back on what
+ran before: it writes `./held-back.env` (the Paper build and the plugin
+versions of the record; `compose.yaml` reads it after `./plugins.conf`, so it
+wins), points the two image names back at the kept images, and recreates the
+containers. Plugin jars that the failed start had downloaded and that no
+manifest names are removed (only ones named like a plugin that was pinned,
+such as a newer `ViaVersion-...jar`). The owner gets one message: put back and
+healthy (nothing to do; a plugin whose version could not be held is named),
+put back but not exactly as before, or not healthy on the old versions either.
+There is no step back while `compose.yaml` sets
+another Minecraft version than the record's (a move by hand has begun): the
+old Paper build and plugins must not start on another version, and the owner
+hears that instead. `./held-back.env` stays for the week, so every start
+of the server (a reboot, `mc-stack up -d`) installs the same versions; the
+next Monday's run removes it and tries the newest again, and says that it
+needs a look if the server was held back before that run already. Going back
+needs the network (Paper and Modrinth serve the older files) and changes no
+world data.
+
+Between Mondays nothing is pinned otherwise: a restart of the server still
+takes the newest Paper build and plugins, as it always did.
+
+**By hand.**
+- **Back to what ran before the last update** (a problem that shows only in the
+  game): `~/minecraft/pins.py hold ~/.local/state/minecraft/before.json`, then
+  `~/minecraft/pins.py restore-images ~/.local/state/minecraft/before.json`,
+  then `mc-stack up -d --no-deps --pull never --force-recreate minecraft
+  backup`, and once
+  the server is healthy `~/minecraft/pins.py check
+  ~/.local/state/minecraft/before.json` (it prints what differs; `hold` says
+  which plugin it could not hold, if any). Only
+  while the server is still on the Minecraft version of that record: after a
+  move to a new version its Paper build and plugins do not fit, and `hold`
+  refuses. The next Monday's run lifts it again; to stay longer, switch the
+  timer off (`systemctl --user disable --now minecraft-update.timer`; a plain
+  `stop` ends with the next reboot) and on again when a fixed version is out
+  (`systemctl --user enable --now minecraft-update.timer`). To lift it
+  yourself: delete `./held-back.env` and `mc-stack up -d --no-deps minecraft`.
+- **Plugins:** the list is `MODRINTH_PROJECTS` in `./plugins.conf` (slugs,
+  comma-separated; `project:version-id` pins one), then
+  `mc-stack up -d --no-deps minecraft`.
+- **New Minecraft version:** `./version-notice.py` tells the owner once when
+  Paper has a stable build for a newer version
+  (<https://fill.papermc.io/v3/projects/paper>); nothing moves by itself. To
+  move: make sure `./held-back.env` does not exist (delete it: its pins are for
+  the old version), make sure the newest backup is fresh (Backups), set
+  `VERSION` in `compose.yaml` (in the checkout), `mc-stack up -d --no-deps
+  minecraft`, and commit. Worlds cannot be moved back to an older version, and
+  after the move everybody needs that version or newer: ViaVersion lets newer
+  games onto an older server, not older games onto a newer one.
+
+**The playit agent.** `./agent-update.py` (its header has the details) runs
+after every good update. It first makes sure the agent that `./.env` names runs
+(`MC_PLAYIT_IMAGE`; without that line the one in `compose.yaml`), then asks the
+public address (`MC_ADDRESS`) from inside the server's container, through the
+tunnel; if that does not answer although the server is healthy, the owner
+hears it (an answer counts whatever Docker says of the server's health; no
+answer from a server that is not healthy is no verdict on the agent). A newer
+release (tags `vX.Y.Z`, no drafts or pre-releases) is tried
+once it and its image are three days old: a dry look whether the image knows
+the options `compose.yaml` starts it with, then a trial with the image named
+only in that one command's environment, in which the address must answer and
+still answer three minutes later from the same container without a restart.
+Only then is `MC_PLAYIT_IMAGE` in `./.env` changed, and the owner gets one
+short message. A version that does not pass is rejected and the old agent
+comes back. Every change of `./.env` is noted beforehand
+(`~/.local/state/minecraft/agent.json`), so a run that is cut off in the
+middle is undone by the next one, and `update.sh` makes sure of that at its
+start (`agent-update.py settle`). What is decided and the message about it are
+written together; a message that does not get out is sent by the next run,
+with its day. An agent that somebody stopped stays stopped (said once).
+`~/minecraft/agent-update.py status` shows what runs and what was rejected,
+`~/minecraft/agent-update.py back` puts the agent before back by hand and
+rejects the one it leaves, whatever the address answers at that moment, and
+`~/minecraft/agent-update.py allow X.Y.Z` lets a rejected version be tried
+again. When a message says that a newer agent "needs a hand" (it does not
+know an option, or does not start the way this setup starts it): compare the
+`playit` service's `entrypoint` and `command` in `compose.yaml` with the new
+release's notes, change them, `mc-stack up -d --no-deps playit`, and then
+`allow` that version. Restarting the agent disconnects players for some seconds; the run does
+it right after the server's own restart. 1.0.10 broke IPv4-only hosts
+(playit-agent #194; the host has an IPv6 address but no IPv6 route, and 2.1.0
+logs one IPv6 "Network unreachable" error at start, then connects over IPv4),
+which is what the trial is for.
 
 ## Agent key
 

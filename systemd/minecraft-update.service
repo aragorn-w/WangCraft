@@ -1,8 +1,10 @@
 # ~/.config/systemd/user/minecraft-update.service: systemd/minecraft-update.service in the WangCraft repository
 # (linked by ../install.sh).
 # Weekly refresh of the Minecraft server: ~/minecraft/update.sh pulls the
-# moving images, records the running versions for rollback and recreates the
-# server and backup containers (its header has the details). It does nothing
+# moving images, records the running versions and recreates the server and
+# backup containers; if the server does not come back healthy it puts it back
+# on what ran before. Then it looks after the playit agent and after news of a
+# newer Minecraft version (its header has the details). It does nothing
 # when the server is not running or a restore holds the maintenance lock, and
 # fails when the server does not come back healthy within 10 minutes: it then
 # tells the owner (the host's host-alert), and `systemctl --user status
@@ -13,4 +15,6 @@ Description=Weekly Minecraft server image and Paper build refresh
 [Service]
 Type=oneshot
 ExecStart=%h/minecraft/update.sh
-TimeoutStartSec=30min
+# A pull, the recreate with up to 10 minutes for the server, up to twice that
+# again for a step back, and the agent's trial.
+TimeoutStartSec=75min

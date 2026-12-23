@@ -49,9 +49,12 @@
 # `mc-cmd <console command>` (for example `mc-cmd whitelist add NAME`).
 # Updates: ~/.config/systemd/user/minecraft-update.timer runs ./update.sh
 # weekly: it pulls the moving images (java25, mc-backup latest) and recreates
-# the server, which also picks up the newest Paper build for VERSION. playit and pause are
-# pinned by digest and move only by hand (playit-agent#194 broke IPv4-only
-# hosts in 1.0.10; test a new agent before pinning it).
+# the server, which also picks up the newest Paper build for VERSION and the
+# newest plugins; if the server does not come back healthy, it puts it back on
+# what ran before (./held-back.env, below) until the next week. It also moves
+# the playit agent to a newer release once that has passed a test
+# (./agent-update.py; MC_PLAYIT_IMAGE in ./.env). pause is pinned by digest and
+# moves only by hand. README.md, "Updates".
 name: minecraft
 
 services:
@@ -148,9 +151,15 @@ services:
       STOP_DURATION: "90"
       # Chat is in these logs; keep about a week of them.
       ROLLING_LOG_MAX_FILES: "7"
-      MODRINTH_PROJECTS: |
-        viaversion
-        chunky
+    # The plugins (MODRINTH_PROJECTS) are in ./plugins.conf, not above: a value
+    # under environment: would win over ./held-back.env, which exists only
+    # after update.sh has put the server back on the versions that ran before
+    # a failed update, and pins them (Paper build, plugin versions) until the
+    # next week's update tries the newest again. Not in the repository.
+    env_file:
+      - path: ./plugins.conf
+      - path: ./held-back.env
+        required: false
     volumes:
       - type: bind
         source: /mnt/fast/minecraft/vol/data
@@ -170,7 +179,10 @@ services:
         max-file: "2"
 
   playit:
-    image: ghcr.io/playit-cloud/playit-agent:2.1.0@sha256:687c4c49cfff72715f61b2ab4a0a2cde8b4c26dafb717ab2f9f4d848ab0f234b
+    # By digest. ./agent-update.py moves it to a newer release, once that has
+    # passed a test, through MC_PLAYIT_IMAGE in ./.env; without that line, this
+    # one (playit-agent#194 broke IPv4-only hosts in 1.0.10).
+    image: ${MC_PLAYIT_IMAGE:-ghcr.io/playit-cloud/playit-agent:2.1.0@sha256:687c4c49cfff72715f61b2ab4a0a2cde8b4c26dafb717ab2f9f4d848ab0f234b}
     container_name: minecraft-playit
     restart: unless-stopped
     network_mode: "service:netns"

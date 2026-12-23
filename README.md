@@ -2,7 +2,7 @@
 
 Minecraft on a home Linux server, in two parts:
 
-- **[`minecraft/`](minecraft/README.md): the friends' server.** Paper with
+- **[`minecraft/`](minecraft/README.md): the Minecraft server.** Paper with
   ViaVersion and Chunky in Docker, reached through a playit.gg tunnel that makes
   only outbound connections (nothing is open on the host or the router), with a
   whitelist, daily guarded backups on a fixed-size volume, and a weekly update.
@@ -25,7 +25,8 @@ Minecraft on a home Linux server, in two parts:
 | `install.sh` | Links `~/minecraft`, `~/wolf` and the units to this checkout. |
 | `tests/wolf.sh` | Tests of Wolf's supervisor and cleanup scripts and its config check, with stand-ins for Docker (touches nothing real). |
 | `tests/backup-validators.sh` | Tests of the Minecraft backup guard's and restore's archive checks and of `pre-backup-check.sh`, on crafted archives. |
-| `tests/minecraft-update.sh` | Tests of the Minecraft server's weekly update script, with stand-ins for Docker and the host's alert tool (touches nothing real). |
+| `tests/minecraft-update.sh` | Tests of the Minecraft server's weekly update script, with stand-ins for Docker, its helpers and the host's alert tool (touches nothing real). |
+| `tests/minecraft_pins.py`, `tests/minecraft_agent.py`, `tests/minecraft_notice.py` | Tests of the weekly update's helpers: the step back's record and pins, the playit agent's update, the notice of a newer Minecraft version (stand-ins for Docker, Modrinth, GitHub and Paper). |
 | `THIRD_PARTY_NOTICES.md` | The MIT notices for the Games on Whales material some files contain. |
 
 ## Host-only files

@@ -395,7 +395,7 @@ main() {
 
     # 6. The apps' network: its own bridge, which /etc/nftables.conf confines to
     #    the public internet (the game needs Microsoft, Mojang, Modrinth and the
-    #    friends' server through its tunnel, never the LAN, the tailnet or
+    #    Minecraft server through its tunnel, never the LAN, the tailnet or
     #    the host). Wolf's config attaches each app container to it by name.
     nets=$(dt 30 network ls -q --filter "name=^${APP_NET}\$") || die "cannot list Docker networks"
     if [ -z "$nets" ]; then

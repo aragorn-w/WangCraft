@@ -45,7 +45,7 @@ off for Moonlight from the Game Overlay (Cmd-Esc).
    the account's tokens in the app's home folder (below).
 3. **Minecraft.** Create an instance for the version the MacBook runs (26.4),
    with Fabric, then add Sodium and Iris from Prism's mod browser and the
-   Complementary Reimagined shader pack. Join the friends' server at its
+   Complementary Reimagined shader pack. Join the Minecraft server at its
    tunnel address (`../minecraft/README.md`). Quit the Mac's own Minecraft first: one
    account in twice is kicked.
 
@@ -135,7 +135,7 @@ off for Moonlight from the Game Overlay (Cmd-Esc).
 - **What the game can reach.** Far less than Wolf (the `base_create_json` in the
   config): its own Docker network `wolf-apps` (bridge `br-wolf-apps`,
   172.31.43.0/24), which `/etc/nftables.conf` confines to the public internet
-  (Microsoft, Mojang, Modrinth, the friends' server through its tunnel), with
+  (Microsoft, Mojang, Modrinth, the Minecraft server through its tunnel), with
   nothing from it reaching the LAN, the tailnet or the host (checked from inside
   a container); Docker's default capabilities, no-new-privileges (so the game's
   user cannot become root through the image's setuid programs), private

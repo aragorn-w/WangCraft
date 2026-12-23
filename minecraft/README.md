@@ -371,7 +371,10 @@ again. The server downloads the newest Paper build for its
 `VERSION` and the newest ViaVersion and Chunky at every start, so this also
 picks those up. Players online are kicked for about a minute. A run whose
 server does not come back healthy shows as failed in
-`systemctl --user status minecraft-update`.
+`systemctl --user status minecraft-update`. Every run that fails also tells the
+owner, through `~/.local/bin/host-alert` if the host has it: what happened,
+whether friends can still join, and what to do. A run that skips (the server
+is stopped, a restore is running) or succeeds says nothing.
 
 Rollback: `~/.local/state/minecraft/versions.log` has, before and after each
 update, both containers' image digests, the Paper build and the plugin files.

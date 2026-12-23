@@ -16,7 +16,77 @@
 #   ~/.local/state/minecraft/versions.log, for rollback (README); records
 #   again afterwards.
 # - Fails (non-zero) if the server is not healthy within 10 minutes.
+# - A run that fails tells the owner (~/.local/bin/host-alert, if the host has
+#   it): what happened, whether friends can still join, and what to do. A run
+#   that skips or succeeds says nothing.
 set -euo pipefail
+
+# The owner hears of a run that fails, in words that need no knowledge of this
+# script: what happened, how the server was when that was written, what to do.
+look="journalctl --user -u minecraft-update"
+alert=$HOME/.local/bin/host-alert
+told= delivered= text=
+what=()
+# write WHAT IF-HEALTHY [IF-NOT]: sets $text, in one assignment at its end, so
+# that a signal leaves either the whole text or none. How the server is comes
+# from a look at this moment (within 25 s), not from what the run remembers,
+# and carries its time: the text may be sent a second time. State and health
+# together: Docker keeps the last health of a container that has stopped.
+# Healthy is the server's own word; whether friends get through to it is more
+# than this script can see.
+write() {
+    local now at body help="It needs a look: mc-stack ps and mc-stack logs minecraft."
+    now=$(timeout --kill-after=5 20 docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' minecraft 2>/dev/null) || now=
+    at="Checked at $(date '+%-I:%M %p %Z'):"
+    case $now in
+    "running healthy") body="$at the server runs and answers as healthy. $2" ;;
+    running\ *) body="$at the server runs but does not answer as healthy (it is: ${now#running }), so friends may be unable to join. $help${3:+ $3}" ;;
+    ?*) body="$at the server is not running (it is: ${now%% *}), so friends cannot join. $help${3:+ $3}" ;;
+    *) body="$at whether the server runs is not known from here (Docker gave no answer); see mc-stack ps." ;;
+    esac
+    text="Minecraft server's weekly update: $1 $body Details: $look"
+}
+# tell [WHAT IF-HEALTHY [IF-NOT]]: one message to the owner. Its text is written
+# once; a later call (without arguments) sends the same text again, or writes
+# it if a signal ended the first writing. Never changes how the run ends, and
+# does nothing on a host without host-alert.
+tell() {
+    [ $# -eq 0 ] || what=("$@")
+    told=1
+    [ -x "$alert" ] || return 0
+    [ -n "$text" ] || write "${what[@]}"
+    if "$alert" minecraft "$text"; then
+        delivered=1
+    else
+        echo "update.sh: the message to the owner was not sent" >&2
+    fi
+}
+# fail STATUS LOG-TEXT WHAT IF-HEALTHY [IF-NOT]: a line in the log (if any), the
+# message, and the run ends with STATUS.
+fail() {
+    [ -z "$2" ] || echo "update.sh: $2" >&2
+    tell "${@:3}"
+    exit "$1"
+}
+quiet="Nothing to do unless this comes again next week."
+backup="Check that the backup container runs, though (mc-stack ps): without it the world gets no new backups."
+back="How to go back to last week's versions: ~/minecraft/README.md, Updates."
+# What ends the run without a message of its own, a signal included. And once
+# more a message that did not get out: the unit's time limit may have ended the
+# first try, and what is started here still has the time of the unit's stop.
+# From here on a signal ends neither this nor the sending: both are short.
+on_exit() {
+    local status=$?
+    trap '' HUP INT TERM
+    [ "$status" -ne 0 ] || return 0
+    [ -n "$told" ] ||
+        tell "it stopped before it was done (status $status)." "How far it got is in the details. $backup" "$back"
+    [ -n "$delivered" ] || tell
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # -p: the project compose.yaml names, whatever COMPOSE_PROJECT_NAME says.
 compose=(docker compose -p minecraft -f "$HOME/minecraft/compose.yaml")
@@ -32,13 +102,14 @@ fi
 # read (Docker unreachable, no such container) ends the run with an error
 # rather than passing for a deliberate stop.
 running() {
-    local r
+    local r unknown
+    unknown="it could not find out whether the server runs, so it did not update it."
     r=$(docker inspect -f '{{.State.Running}}' minecraft) ||
-        { echo "update.sh: cannot read the server's state; not updating" >&2; exit 1; }
+        fail 1 "cannot read the server's state; not updating" "$unknown" "$quiet"
     case $r in
     true) return 0 ;;
     false) return 1 ;;
-    *) echo "update.sh: unexpected state '$r' for minecraft; not updating" >&2; exit 1 ;;
+    *) fail 1 "unexpected state '$r' for minecraft; not updating" "$unknown" "$quiet" ;;
     esac
 }
 
@@ -87,21 +158,22 @@ if ! running; then
     echo "update.sh: minecraft is not running; skipping"
     exit 0
 fi
-[[ "$(docker inspect -f '{{.State.Health.Status}}' minecraft)" == healthy ]] || {
-    echo "update.sh: minecraft is not healthy; not updating" >&2
-    exit 1
-}
-record "before update" || {
-    echo "update.sh: could not record the running versions completely; not updating" >&2
-    exit 1
-}
-"${compose[@]}" pull --quiet minecraft backup
+[[ "$(docker inspect -f '{{.State.Health.Status}}' minecraft)" == healthy ]] ||
+    fail 1 "minecraft is not healthy; not updating" \
+        "the server was running but did not answer as healthy, so it was not updated." "$quiet"
+record "before update" ||
+    fail 1 "could not record the running versions completely; not updating" \
+        "it could not note down which versions run now, so it did not update." "$backup"
+"${compose[@]}" pull --quiet minecraft backup ||
+    fail $? "" "the new versions could not be downloaded, so this update did not touch the server. It tries again next week." "$quiet"
 if ! running; then
     echo "update.sh: minecraft was stopped during the pull; not recreating"
     exit 0
 fi
-"${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout 600 minecraft backup
-record "after update" || {
-    echo "update.sh: updated, but could not record the new versions completely" >&2
-    exit 1
-}
+"${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout 600 minecraft backup ||
+    fail $? "" "the restart of the server and its backup container with their new versions ended with an error." \
+        "$backup" "$back"
+record "after update" ||
+    fail 1 "updated, but could not record the new versions completely" \
+        "the server was updated, but its new versions could not be noted down for a later step back." \
+        "$backup" "$back"

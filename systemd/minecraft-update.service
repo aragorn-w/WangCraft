@@ -4,8 +4,9 @@
 # moving images, records the running versions for rollback and recreates the
 # server and backup containers (its header has the details). It does nothing
 # when the server is not running or a restore holds the maintenance lock, and
-# fails when the server does not come back healthy within 10 minutes: check
-# with `systemctl --user status minecraft-update` (README "Updates").
+# fails when the server does not come back healthy within 10 minutes: it then
+# tells the owner (the host's host-alert), and `systemctl --user status
+# minecraft-update` shows it (README "Updates").
 [Unit]
 Description=Weekly Minecraft server image and Paper build refresh
 

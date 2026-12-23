@@ -36,7 +36,7 @@ name: wolf
 services:
   pulse:
     # The Wolf image's own pulseaudio binary, run directly (not its init).
-    image: ghcr.io/games-on-whales/wolf:stable@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8
+    image: ${WOLF_IMAGE:-ghcr.io/games-on-whales/wolf:stable@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8}
     container_name: wolf-pulse
     restart: "no"
     network_mode: none
@@ -79,7 +79,7 @@ services:
       retries: 30
 
   wolf:
-    image: ghcr.io/games-on-whales/wolf:stable@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8
+    image: ${WOLF_IMAGE:-ghcr.io/games-on-whales/wolf:stable@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8}
     container_name: wolf
     network_mode: host
     restart: "no"
@@ -115,6 +115,14 @@ services:
       # Wolf's API (full control of Wolf) on a tmpfs only Wolf sees, not in
       # the runtime volume the pulse container shares.
       WOLF_SOCKET_PATH: /run/wolf-api/wolf.sock
+      # Wolf's own defaults, which the host's firewall opens to the tailnet.
+      # Only a trial of update.py sets others, which it does not open.
+      WOLF_HTTPS_PORT: ${WOLF_HTTPS_PORT:-47984}
+      WOLF_HTTP_PORT: ${WOLF_HTTP_PORT:-47989}
+      WOLF_CONTROL_PORT: ${WOLF_CONTROL_PORT:-47999}
+      WOLF_RTSP_SETUP_PORT: ${WOLF_RTSP_SETUP_PORT:-48010}
+      WOLF_VIDEO_PING_PORT: ${WOLF_VIDEO_PING_PORT:-48100}
+      WOLF_AUDIO_PING_PORT: ${WOLF_AUDIO_PING_PORT:-48200}
     volumes:
       # Wolf's data volume (wolf-up.sh exports the path it checked).
       - ${WOLF_DATA:?run wolf-up.sh}:/etc/wolf:rw

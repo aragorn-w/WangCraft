@@ -12,7 +12,8 @@
 #      the miner service (CARD_LOCKS below), takes the cards behind them from it,
 #   4. makes sure the NVIDIA driver volume matches the loaded kernel module and
 #      the driver Dockerfile, rebuilding it otherwise,
-#   5. builds the Minecraft app image if its Dockerfile changed,
+#   5. builds the Minecraft app image if there is none (update.py keeps it
+#      current),
 #   6. makes sure the apps' confined network exists, seeds Wolf's config if
 #      there is none, and keeps Wolf's data private,
 #   7. runs Wolf (docker compose up) until Wolf exits or the unit is stopped,
@@ -28,28 +29,37 @@
 # that no Wolf container is left: llama-server's guards refuse to start while
 # it exists, because the locks die with the processes and the containers may
 # not.
+# update.py (README.md, "Updating") runs this script too, to try a new version
+# before it is used: with WOLF_TRIAL=1, the images in WOLF_IMAGE and
+# WOLF_APP_IMAGE, a data folder of its own in WOLF_DATA, and other ports.
 set -euo pipefail
 umask 077
 
 HERE=$(dirname "$(readlink -f "$0")")
 COMPOSE=$HERE/compose.yaml
-# WOLF_DATA is set only by ../tests/wolf.sh; compose.yaml mounts the same path.
+TRIAL=${WOLF_TRIAL:-}
+# WOLF_DATA is set only by update.py's trials and by ../tests; compose.yaml mounts
+# the same path.
 DATA=${WOLF_DATA:-/mnt/fast/wolf}
 export WOLF_DATA=$DATA
 VOLUME=nvidia-driver-vol
 FILL=wolf-nvidia-fill
 FILL_RECIPE=fill2
 APP_IMAGE=wolf-prismlauncher:java25
+[ -z "$TRIAL" ] || APP_IMAGE=${WOLF_APP_IMAGE:?}
+WOLF_REPO=ghcr.io/games-on-whales/wolf
 APP_NET=wolf-apps
 APP_BRIDGE=br-wolf-apps
 APP_SUBNET=172.31.43.0/24
 STATE=$HOME/.local/state/wolf
+# The Wolf image update.py chose, by digest, instead of compose.yaml's.
+WOLF_PIN=$STATE/wolf-image
 CLAIM=$HOME/.local/state/gpu-claims/wolf
 # Both Dockerfiles use nothing from a build context: an empty one.
 CONTEXT=$STATE/empty-context
 OWNER_LOCK=$HOME/.local/state/gpu-owner.lock
 # The same file gpu-job uses.
-MAINT_LOCK=${GPU_JOB_LOCK:-$HOME/.local/state/nightly-upgrade/gpu-maintenance.lock}
+MAINT_LOCK=$HOME/.local/state/nightly-upgrade/gpu-maintenance.lock
 # The host's miner service, if installed: one lock file per card (named by its
 # device minor), and the host's helper that stops a miner and waits until it is
 # gone. Without those files nothing below about it happens.
@@ -191,7 +201,18 @@ main() {
 
     mkdir -p "$STATE" "$CONTEXT" "$(dirname "$OWNER_LOCK")" "$(dirname "$MAINT_LOCK")"
     exec 7>>"$STATE/supervisor.lock"
-    flock -n 7 || { echo "wolf-up: another Wolf supervisor is running" >&2; exit 75; }
+    if ! flock -n 7; then
+        # An update's trial takes a minute or two, or some more if it rebuilds the
+        # driver volume, and then ends by itself; its data folder exists only that
+        # long.
+        if [ -z "$TRIAL" ] && [ -d "$DATA/update-trial" ]; then
+            log "an update is being tested; waiting for that to finish"
+            bg flock -w 1200 7 || { echo "wolf-up: the test of an update did not finish" >&2; exit 75; }
+        else
+            echo "wolf-up: another Wolf supervisor is running" >&2
+            exit 75
+        fi
+    fi
     exec 8>>"$OWNER_LOCK"
     flock -n -s 8 || { echo "wolf-up: llama-server holds the GPUs (gpu-owner.lock): llm-stop first" >&2; exit 76; }
     exec 9>>"$MAINT_LOCK"
@@ -218,7 +239,9 @@ main() {
     [ -d /mnt/fast ] && mountpoint -q /mnt/fast || die "/mnt/fast is not mounted"
     # Wolf's data lives on its own fixed-size volume (../host/fstab.wolf-volume),
     # so a game's files can never fill /mnt/fast; never write to the bare folder.
-    mountpoint -q "$DATA" || die "$DATA is not mounted (its volume: sudo systemctl start mnt-fast-wolf.mount)"
+    volume=$DATA
+    [ -z "$TRIAL" ] || volume=$(dirname "$DATA")
+    mountpoint -q "$volume" || die "$volume is not mounted (its volume: sudo systemctl start mnt-fast-wolf.mount)"
 
     stop_point
 
@@ -259,10 +282,20 @@ main() {
     for node in "$WOLF_NVIDIA_DEVICE" "$WOLF_NVENC_DEVICE" "$WOLF_CARD" "$WOLF_RENDER_NODE"; do
         [ -c "$node" ] || die "$node is not a character device"
     done
+    # For update.py, which checks that a game gets these and no others.
+    [ -z "${RUNTIME_DIRECTORY:-}" ] \
+        || echo "$WOLF_NVIDIA_DEVICE $WOLF_CARD $WOLF_RENDER_NODE" >"$RUNTIME_DIRECTORY/devices"
     log "GPU $WOLF_GPU_UUID at $pci: $WOLF_NVIDIA_DEVICE (NVENC also $WOLF_NVENC_DEVICE) $WOLF_CARD $WOLF_RENDER_NODE"
 
     reserve_cards "$minor" "$index"
 
+    if [ -z "$TRIAL" ]; then
+        WOLF_IMAGE=
+        [ ! -e "$WOLF_PIN" ] || WOLF_IMAGE=$(<"$WOLF_PIN")
+    fi
+    [ -z "$WOLF_IMAGE" ] || [[ $WOLF_IMAGE =~ ^"$WOLF_REPO"(:[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64}$ ]] \
+        || die "$WOLF_PIN does not name an image of $WOLF_REPO by digest (delete it to go back to compose.yaml's)"
+    export WOLF_IMAGE
     # All of compose's output is read before it is cut: with a reader that
     # stops early (head), docker compose exits 255 when its next write meets
     # the closed pipe, and under pipefail that ended the start with no word
@@ -270,6 +303,10 @@ main() {
     images=$(dt 30 compose -p wolf -f "$COMPOSE" config --images) || die "cannot read the images in $COMPOSE"
     WOLF_IMAGE=${images%%$'\n'*}
     [ -n "$WOLF_IMAGE" ] || die "no Wolf image in $COMPOSE"
+    # What finishes the driver volume below: in a trial the image in use, since the
+    # volume stays.
+    tools=$WOLF_IMAGE
+    [ -z "$TRIAL" ] || tools=${WOLF_TOOL_IMAGE:?}
 
     stop_point
 
@@ -322,7 +359,7 @@ main() {
         # timeout directly, not through dt: a cancelled bg must signal the
         # process that owns the command (timeout passes it to its child).
         bg timeout --kill-after=5 300 docker run --rm --name wolf-nvidia-mark --label wangcraft.wolf=helper \
-            --network none --entrypoint sh -v "$VOLUME:/usr/nvidia" "$WOLF_IMAGE" \
+            --network none --entrypoint sh -v "$VOLUME:/usr/nvidia" "$tools" \
             -c "ldconfig -n /usr/nvidia/lib /usr/nvidia/lib32 \
                 && test -e /usr/nvidia/lib/libnvidia-encode.so.$version \
                 && test -e /usr/nvidia/lib/libnvidia-egl-wayland.so.1 \
@@ -335,13 +372,22 @@ main() {
 
     stop_point
 
-    # 5. The Minecraft app image, rebuilt when its Dockerfile changes.
+    # 5. The Minecraft app image. Later ones come from update.py, which tests
+    #    them before a game can get them, also when the Dockerfile has changed.
     want=$(sha256sum "$HERE/prismlauncher.Dockerfile" | cut -d' ' -f1)
-    have=$(dt 30 image inspect -f '{{index .Config.Labels "wangcraft.dockerfile"}}' \
-        "$APP_IMAGE" 2>/dev/null || true)
-    if [ "$have" != "$want" ]; then
+    found=$(dt 30 image ls -q "$APP_IMAGE") || die "cannot list Docker images"
+    if [ -n "$found" ]; then
+        have=$(dt 30 image inspect -f '{{index .Config.Labels "wangcraft.dockerfile"}}' "$APP_IMAGE")
+        [ "$have" = "$want" ] \
+            || log "prismlauncher.Dockerfile has changed since $APP_IMAGE was built: ~/wolf/update.py now builds and tests a new one"
+    elif [ -n "$TRIAL" ]; then
+        die "there is no image $APP_IMAGE"
+    else
+        # With the base's Prism Launcher and today's Fedora packages.
         log "building $APP_IMAGE"
+        base=$(sed -n 's/^ARG BASE=//p' "$HERE/prismlauncher.Dockerfile")
         bg docker build -q -t "$APP_IMAGE" --label "wangcraft.dockerfile=$want" \
+            --label "wangcraft.base=$base" --label "wangcraft.default-base=$base" \
             -f "$HERE/prismlauncher.Dockerfile" "$CONTEXT" >/dev/null
     fi
 
@@ -374,7 +420,7 @@ main() {
     routes=$(ip -4 route show default) || die "cannot read the default route"
     uplink=$(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }' <<<"$routes")
     [ -n "$uplink" ] || die "no default route: cannot tell the uplink the apps' bridge may use"
-    python3 -I "$HERE/wolf-check.py" firewall /dev/stdin "$uplink" <<<"$fw" \
+    python3 -I "$HERE/wolf-check.py" firewall /dev/stdin "$uplink" ${TRIAL:+trial} <<<"$fw" \
         || die "the loaded firewall does not confine Wolf (above): sudo nft -f /etc/nftables.conf"
 
     # All games together run in wolfgames.slice (config.toml's CgroupParent):
@@ -433,7 +479,7 @@ main() {
     # The live config decides what each game's container gets, and it outlives
     # the seed: every docker app must have exactly the confined settings, and
     # every paired client's app folder a protected udev folder.
-    python3 -I "$HERE/wolf-check.py" config "$DATA/cfg/config.toml" "$DATA" \
+    python3 -I "$HERE/wolf-check.py" config "$DATA/cfg/config.toml" "$DATA" "$APP_IMAGE" \
         || die "Wolf's config or a game folder is not the confined one (above; README.md)"
 
     # 7. Wolf. compose runs in the background so a stop interrupts the wait.

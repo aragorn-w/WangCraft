@@ -1,0 +1,21 @@
+# ~/.config/systemd/user/wolf-update.service: systemd/wolf-update.service in the WangCraft repository
+# (linked by ../install.sh).
+# Daily: ~/wolf/update.py looks for a newer Wolf, Prism Launcher and packages,
+# tests what it finds in a real start of Wolf apart from the one players use, and
+# uses it only then (its header; README "Updating"). It does nothing while Wolf
+# runs.
+[Unit]
+Description=Update Wolf and its Minecraft app image (~/wolf/README.md)
+
+[Service]
+Type=oneshot
+ExecStart=%h/wolf/update.py
+# Containers and the test's data folder, in case it was killed.
+ExecStopPost=%h/wolf/update.py clean
+Nice=10
+IOSchedulingClass=idle
+# Two builds or pulls, up to six test starts.
+TimeoutStartSec=3h
+# A stop ends the test, and so Wolf (up to 240 s: wolf.service).
+TimeoutStopSec=6min
+KillMode=mixed

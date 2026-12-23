@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Checks run by wolf-up.sh before every start (README.md here). Exit 1 with
-the reasons if anything is off.
+"""Checks run by wolf-up.sh before every start, and by update.py on a new
+version (README.md here). Exit 1 with the reasons if anything is off.
 
-  wolf-check.py config CONFIG DATA
+  wolf-check.py config CONFIG DATA IMAGE
       Wolf's live config.toml (the seed is copied only once; Wolf then owns
       the file): every app's runner is exactly the confined one (an
-      allowlist), and every game folder that exists is root's.
-  wolf-check.py firewall NFT_JSON UPLINK
+      allowlist) with IMAGE, and every game folder that exists is root's.
+  wolf-check.py firewall NFT_JSON UPLINK [trial]
       The loaded firewall (`nft -j list table inet filter`): Wolf's ports are
       reachable from the tailnet only, and the games' bridge is confined to
-      the internet through UPLINK (the default route's interface).
+      the internet through UPLINK (the default route's interface). trial: for
+      a trial of update.py, whose ports nobody may reach, the tailnet included.
+  wolf-check.py container INSPECT_JSON DATA IMAGE NVIDIA CARD RENDER
+      A running game's container (`docker inspect`): what Wolf made of that
+      config. It has the config's limits, and beyond them only what Wolf is known
+      to add: its own folder (root's, as above) and sockets, and the streaming
+      card's three nodes.
 
 Why the game folders: Wolf mounts <DATA>/<client>/<app> as the game's
 /home/retro and <that>/udev as its /run/udev. Were the game able to write
@@ -23,11 +29,11 @@ it: root's, mode 0755. This checks every game folder that exists.
 import ipaddress
 import json
 import os
+import re
 import stat
 import sys
 import tomllib
 
-APP_IMAGE = "wolf-prismlauncher:java25"
 RUNNER_TYPES = {"docker", "process"}
 # Process runners run inside Wolf's own (privileged) container: only the test
 # pattern's command is allowed.
@@ -76,7 +82,7 @@ def docker_apps(cfg):
                 yield profile.get("id", "?"), app, runner
 
 
-def config_problems(cfg):
+def config_problems(cfg, image):
     out = []
     for client in cfg.get("paired_clients", []):
         settings = client.get("settings", {})
@@ -107,9 +113,9 @@ def config_problems(cfg):
                 )
     for profile_id, app, runner in docker_apps(cfg):
         name = f"{profile_id}/{app.get('title')}"
-        if runner.get("image") != APP_IMAGE:
+        if runner.get("image") != image:
             out.append(
-                f"{name}: runner image must be {APP_IMAGE} (built here), not {runner.get('image')!r}"
+                f"{name}: runner image must be {image} (built here), not {runner.get('image')!r}"
             )
         try:
             base = json.loads(runner.get("base_create_json") or "{}")
@@ -203,9 +209,9 @@ def owned_by_root(path):
     return None
 
 
-def folder_problems(cfg, data):
+def folder_problems(chains):
     out = []
-    for chain in game_folders(cfg, data):
+    for chain in chains:
         for path in chain + [os.path.join(chain[-1], "udev")]:
             try:
                 why = owned_by_root(path)
@@ -256,6 +262,9 @@ def folder_problems(cfg, data):
 
 WOLF_TCP = {47984, 47989, 48010}
 WOLF_UDP = {47999, 48100, 48200}
+# update.py's trials use these instead, and nobody may reach them.
+TRIAL_TCP = {17984, 17989, 18010}
+TRIAL_UDP = {17999, 18100, 18200}
 BRIDGE = "br-wolf-apps"
 BRIDGE_DROPPED = {
     "0.0.0.0/8",
@@ -329,9 +338,9 @@ def has(matches, key, op, values):
     return any(k == key and o == op and v == values for k, o, v in matches)
 
 
-def accept_kind(matches):
-    """Why an accept rule in the input chain cannot admit Wolf's ports from
-    outside the tailnet, or None if it might."""
+def accept_kind(matches, trial=False):
+    """Why an accept rule in the input chain cannot admit Wolf's ports (trial: nor
+    those of a trial) from outside the tailnet, or None if it might."""
     for key, op, vals in matches:
         if key in ("meta iif", "meta iifname") and op == "==" and vals == {"lo"}:
             return "loopback"
@@ -352,13 +361,35 @@ def accept_kind(matches):
         if key == "meta iifname" and op == "==" and vals == {"tailscale0"}:
             return "tailnet"
         if op == "==" and vals is not None and all(type(v) is int for v in vals):
-            if key == "tcp dport" and not vals & WOLF_TCP:
+            tcp = WOLF_TCP | (TRIAL_TCP if trial else set())
+            udp = WOLF_UDP | (TRIAL_UDP if trial else set())
+            if key == "tcp dport" and not vals & tcp:
                 return "other tcp ports"
-            if key == "udp dport" and not vals & WOLF_UDP:
+            if key == "udp dport" and not vals & udp:
                 return "other udp ports"
-            if key == "th dport" and not vals & (WOLF_TCP | WOLF_UDP):
+            if key == "th dport" and not vals & (tcp | udp):
                 return "other ports"
     return None
+
+
+def admits_trial_ports(matches):
+    """Whether an accept rule could let a trial's ports through: nothing in it
+    limits it to other ports."""
+    for key, op, vals in matches:
+        if op == "==" and (
+            (key == "ip protocol" and vals == {"icmp"})
+            or (key == "ip6 nexthdr" and vals == {"ipv6-icmp"})
+            or (key == "meta l4proto" and vals and vals <= {"icmp", "ipv6-icmp"})
+        ):
+            return False
+        if op == "==" and vals is not None and all(type(v) is int for v in vals):
+            if key == "tcp dport" and not vals & TRIAL_TCP:
+                return False
+            if key == "udp dport" and not vals & TRIAL_UDP:
+                return False
+            if key == "th dport" and not vals & (TRIAL_TCP | TRIAL_UDP):
+                return False
+    return True
 
 
 def disjoint_from_wolf(matches):
@@ -407,7 +438,7 @@ def disjoint_from_wolf(matches):
     return False
 
 
-def firewall_problems(doc, uplink):
+def firewall_problems(doc, uplink, trial=False):
     out = []
     items = doc.get("nftables", [])
     chains = {i["chain"]["name"]: i["chain"] for i in items if "chain" in i}
@@ -464,13 +495,15 @@ def firewall_problems(doc, uplink):
             )
         if verdict != "accept":
             continue
-        kind = accept_kind(matches)
+        kind = accept_kind(matches, trial)
         if kind is None:
             out.append(
                 f"input rule {n + 1} accepts traffic that could reach Wolf's ports from outside the tailnet"
             )
         elif bridge_drop_at is None and kind not in ("loopback", "replies"):
             out.append(f"input rule {n + 1} ({kind}) accepts before the {BRIDGE} drop")
+        elif trial and kind == "tailnet" and admits_trial_ports(matches):
+            out.append(f"input rule {n + 1} lets the tailnet reach a trial's ports")
     if bridge_drop_at is None:
         out.append(f"input has no rule dropping everything from {BRIDGE}")
     for proto, ports in (("tcp", WOLF_TCP), ("udp", WOLF_UDP)):
@@ -511,20 +544,159 @@ def firewall_problems(doc, uplink):
     return out
 
 
+# What Wolf adds to a game (runners/docker.cpp at v2026.12), beside the config's
+# driver volume: where it is mounted -> the source it must have.
+GAME_FOLDER = r"{data}/[^/]+/[^/]+"
+RUNTIME_VOLUME = r"/[^:]*/volumes/wolf_runtime/_data"
+WOLF_MOUNTS = {
+    r"/home/retro": GAME_FOLDER,
+    r"/run/udev": GAME_FOLDER + "/udev",
+    r"/usr/bin/fake-udev": r"{data}/fake-udev",
+    r"/run/user/wolf/pulse-socket": RUNTIME_VOLUME + "/pulse-socket",
+    r"/run/user/wolf/wayland-\d+": RUNTIME_VOLUME + r"/wayland-\d+",
+}
+SHARED_NODES = {
+    "/dev/nvidia-modeset",
+    "/dev/nvidia-uvm",
+    "/dev/nvidia-uvm-tools",
+    "/dev/nvidiactl",
+}
+# What Docker hides or write-protects by itself (it may add to these).
+PROTECTED = {
+    "MaskedPaths": {
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/sched_debug",
+        "/proc/timer_list",
+        "/sys/firmware",
+    },
+    "ReadonlyPaths": {
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+    },
+}
+# Not in the config, so they must be Docker's own defaults.
+UNSET = (
+    "CapAdd",
+    "ExtraHosts",
+    "GroupAdd",
+    "Links",
+    "PidMode",
+    "PortBindings",
+    "PublishAllPorts",
+    "Sysctls",
+    "UTSMode",
+    "UsernsMode",
+    "VolumesFrom",
+)
+
+
+def input_majors():
+    """The device classes Wolf lets a game open: input devices and hidraw, whose
+    number the kernel gives out."""
+    with open("/proc/devices") as f:
+        named = re.findall(r"^\s*(\d+) (\S+)$", f.read(), re.MULTILINE)
+    return {"13"} | {number for number, name in named if name == "hidraw"}
+
+
+def container_problems(found, data, image, nodes):
+    out = []
+    config, host = found["Config"], found["HostConfig"]
+    if config["Image"] != image:
+        out.append(f"runs {config['Image']!r}, not {image}")
+    if (config.get("Labels") or {}).get("wangcraft.wolf") != "app":
+        out.append("lacks the label wangcraft.wolf=app")
+    env = dict(e.partition("=")[::2] for e in config.get("Env") or [])
+    for key, want in REQUIRED_ENV.items():
+        if env.get(key) != want:
+            out.append(f"has {key}={env.get(key)!r}, not {want!r}")
+    for key, want in REQUIRED_HOST.items():
+        have = host.get(key)
+        if key != "Binds" and have != want and not (want == [] and have is None):
+            out.append(f"HostConfig {key} is {have!r}, not {want!r}")
+    for key, ceiling in CEILINGS.items():
+        value = host.get(key)
+        if type(value) is not int or not 0 < value <= ceiling:
+            out.append(f"HostConfig {key} is {value!r}, not in 1..{ceiling}")
+    if host.get("MemorySwap") != host.get("Memory"):
+        out.append("may swap: HostConfig MemorySwap is not Memory")
+    for key in UNSET:
+        if host.get(key):
+            out.append(f"HostConfig {key} is {host[key]!r}, but must not be set")
+    if (host.get("RestartPolicy") or {}).get("Name") not in (None, "", "no"):
+        out.append(f"would start again by itself: {host['RestartPolicy']!r}")
+    for key in ("IpcMode", "CgroupnsMode"):
+        if host.get(key) != "private":
+            out.append(f"HostConfig {key} is {host.get(key)!r}, not 'private'")
+    for key, paths in PROTECTED.items():
+        if bare := sorted(paths - set(host.get(key) or [])):
+            out.append(f"HostConfig {key} lacks {bare}")
+    networks = set(found["NetworkSettings"]["Networks"])
+    if networks != {REQUIRED_HOST["NetworkMode"]}:
+        out.append(f"is on the networks {sorted(networks)}")
+    for rule in host.get("DeviceCgroupRules") or []:
+        match = re.fullmatch(r"c (\d+):\* rwm", rule)
+        if not match or match[1] not in input_majors():
+            out.append(f"may use devices by the rule {rule!r}")
+    given = {d["PathOnHost"] for d in host.get("Devices") or []}
+    for path in sorted(given - SHARED_NODES - set(nodes)):
+        out.append(f"has the device {path}")
+    for path in sorted(set(nodes) - given):
+        out.append(f"lacks the streaming card's {path}")
+    folders, places = set(), [m["Destination"].rstrip("/") for m in found["Mounts"]]
+    for where in ("/usr/nvidia", *WOLF_MOUNTS):
+        if not any(re.fullmatch(where, place) for place in places):
+            out.append(f"has nothing mounted at {where}")
+    for mount in found["Mounts"]:
+        place, source = mount["Destination"].rstrip("/"), mount["Source"]
+        if place == "/usr/nvidia":
+            if mount.get("Name") != "nvidia-driver-vol" or mount["RW"]:
+                out.append("can write to /usr/nvidia, or it is not the driver volume")
+            continue
+        for where, what in WOLF_MOUNTS.items():
+            if re.fullmatch(where, place):
+                if not re.fullmatch(what.replace("{data}", re.escape(data)), source):
+                    out.append(f"has {source} at {place}")
+                elif place in ("/home/retro", "/run/udev"):
+                    folders.add(source.removesuffix("/udev"))
+                break
+        else:
+            out.append(f"has {source} at {place}")
+    if len(folders) != 1:
+        out.append(f"has the folders of {len(folders)} games")
+        return out
+    home = folders.pop()
+    if not os.path.isdir(os.path.join(home, "udev")):
+        out.append(f"has no {home}/udev")
+    return out + folder_problems([[os.path.dirname(home), home]])
+
+
 def main(argv):
-    if len(argv) == 4 and argv[1] == "firewall":
+    if len(argv) == 8 and argv[1] == "container":
         with open(argv[2]) as f:
-            problems = firewall_problems(json.load(f), argv[3])
+            found = json.load(f)
+        data = os.path.realpath(argv[3])
+        problems = container_problems(found, data, argv[4], argv[5:])
+        for problem in problems:
+            print(f"wolf-check: the game {problem}", file=sys.stderr)
+        return 1 if problems else 0
+    if len(argv) in (4, 5) and argv[1] == "firewall" and argv[4:] in ([], ["trial"]):
+        with open(argv[2]) as f:
+            problems = firewall_problems(json.load(f), argv[3], trial=bool(argv[4:]))
         for problem in problems:
             print(f"wolf-check: firewall: {problem}", file=sys.stderr)
         return 1 if problems else 0
-    if len(argv) != 4 or argv[1] != "config":
+    if len(argv) != 5 or argv[1] != "config":
         print(__doc__, file=sys.stderr)
         return 2
     with open(argv[2], "rb") as f:
         cfg = tomllib.load(f)
     try:
-        problems = config_problems(cfg) + folder_problems(cfg, argv[3])
+        problems = config_problems(cfg, argv[4])
+        problems += folder_problems(game_folders(cfg, argv[3]))
     except (ValueError, OSError) as err:
         problems = [str(err)]
     for problem in problems:

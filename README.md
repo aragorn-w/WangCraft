@@ -20,7 +20,7 @@ Minecraft on a home Linux server, in two parts:
 |---|---|
 | `minecraft/` | The server's compose stack, its scripts and its runbook (README). Deployed as `~/minecraft`. |
 | `wolf/` | Wolf's compose file, its supervisor scripts, the app image, the config seed and the README. Deployed as `~/wolf`. |
-| `systemd/` | The systemd user units: `wolf.service` (on demand) and `minecraft-update.service`/`.timer` (weekly). |
+| `systemd/` | The systemd user units: `wolf.service` (on demand), `wolf-update.service`/`.timer` (daily) and `minecraft-update.service`/`.timer` (weekly). |
 | `host/` | Copies of the root-level files both rely on (firewall rules, a Docker drop-in, the volume's fstab line, Wolf's udev rules). |
 | `install.sh` | Links `~/minecraft`, `~/wolf` and the units to this checkout. |
 | `tests/wolf.sh` | Tests of Wolf's supervisor and cleanup scripts and its config check, with stand-ins for Docker (touches nothing real). |

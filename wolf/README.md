@@ -211,16 +211,65 @@ off for Moonlight from the Game Overlay (Cmd-Esc).
 
 ## Updating
 
-Images are pinned by digest in `compose.yaml` and the Dockerfiles. To move to a
-newer Wolf release, pull `ghcr.io/games-on-whales/wolf:stable`, check its
-`org.opencontainers.image.revision` label against the release tag, and pin the
-new digest; read its release notes for config changes first. Recheck what the
-game's container gets (`docker inspect` while a game runs): the read-only
-driver mount relies on Wolf's runner as of v2026.12 (with
-`NVIDIA_DRIVER_VOLUME_NAME` unset it would otherwise ask the NVIDIA runtime for
-every GPU; the config's `DeviceRequests`, `Runtime` and
-`NVIDIA_VISIBLE_DEVICES=void` prevent that), and so do the PulseAudio split
-(the image's `startup.sh` must still skip its own PulseAudio when
-`PULSE_SERVER` is set), the udev folder's place and the start script's use of
-`HOME`. `../tests/wolf.sh` tests the supervisor and cleanup scripts and the
-config check without touching Docker or Wolf's data.
+Wolf and the app image (Prism Launcher, Java, SDL, gamescope, Mesa) update
+themselves. `wolf-update.timer` runs `update.py` every day at 06:30:
+
+```sh
+systemctl --user enable --now wolf-update.timer   # once
+~/wolf/update.py status            # what runs, and what is kept for going back
+~/wolf/update.py now               # look now, package updates included
+~/wolf/update.py rollback app      # Prism & co. back to the version before (or: wolf)
+~/wolf/update.py resume app        # let it update again, also to what it rejected
+```
+
+- **What it takes.** Wolf's newest GitHub release, by the image built from that
+  release's commit (Wolf publishes no image tag per release, and `stable` can move
+  without one); the newest Prism Launcher that its Fedora repository offers; Games
+  on Whales' newest base image. Each must have been out for three days, because
+  Wolf holds the Docker socket: a broken or hijacked release should be noticed
+  first. For images those days count from when this host first saw the digest.
+  Package updates from Fedora and Adoptium (Java) come with them, or once a week,
+  without a wait.
+- **How it tests.** The app image first without a GPU: its start script must hand
+  gamescope the stream's size, and Prism and Java 25 must run. Then a real start by
+  `wolf-up.sh` with all its checks, but apart from what players use: the new
+  images, a copy of the config in a data folder of its own (`update-trial` on
+  Wolf's volume, removed afterwards), and ports that no client knows and the
+  firewall does not open (checked: a rule that lets the whole tailnet in stops a
+  test, not a normal start). For that time, and until every container of the test
+  is seen gone, the GPUs count as claimed for the host's other users
+  (`~/.local/state/gpu-claims/wolf-update`; `update.py clean` releases it, or `update.py disown` if it names containers that are not Wolf's).
+  Wolf's API starts the Minecraft app there for a session without a client. Wolf
+  must encode on the GPU, the game's container must be confined as `config.toml`
+  says (`wolf-check.py container`), gamescope and Prism must run on the streaming
+  card, and the paired clients must survive in the config. It does not log in or
+  start Minecraft itself, and streams nothing. That takes the card for about a
+  minute, only when there is something to test (some minutes more if the driver
+  volume must be rebuilt first); a `stream-start` meanwhile waits for it.
+- **What a failure changes: nothing.** A new version is used only after it has
+  passed. The version in use is then tested the same way, to tell a bad version
+  from another problem. The owner gets one message, if the host has
+  `~/.local/bin/host-alert`: what happened, that nothing untested was put in use,
+  what to do if anything, and last the reason in the tools' words. A Wolf release
+  that failed is not tried again, an app image after a week, or after two days if
+  it could not even be built.
+- **When it waits.** While Wolf runs, another program uses the streaming card or has
+  reserved it, the LLM holds the GPUs, or the host installs packages. A miner is
+  no reason to wait: the start takes the card from it, as every start of Wolf
+  does. Where the host has the miner service, the updater asks it whether the
+  card is free (`wangcoin-status --free`), and waits if that cannot be told.
+  After 14 days without a complete run it says so.
+- **Where the versions are.** `~/.local/state/wolf/wolf-image` names the Wolf image
+  by digest and wins over the one in `compose.yaml`, which a new host starts
+  with; delete it to go back to that. The app image is the local tag
+  `wolf-prismlauncher:java25`, with `:previous` beside it. After a change to
+  `prismlauncher.Dockerfile`, `update.py now` builds and tests the new image;
+  `stream-start` alone keeps using the old one. `update/history.log` lists every
+  change.
+
+Wolf rewrites `config.toml` when a release needs a newer format. The one from
+before the last update is kept as `cfg/config.toml.before-update` on Wolf's volume;
+`rollback wolf` does not put it back (v2026.12 reads the next format too).
+
+`../tests/wolf.sh` and `../tests/wolf_update.py` test the scripts here without
+touching Docker, a GPU or Wolf's data.

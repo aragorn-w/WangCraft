@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/wolf-update.timer: systemd/wolf-update.timer in the WangCraft repository
+# (linked by ../install.sh).
+# Daily at 06:30 by the system clock (the host's time zone), after the 04:00
+# nightly upgrade and Monday's Minecraft update. Persistent: a run missed while
+# the host was off is made up for at the next boot. Enable once with
+#   systemctl --user enable --now wolf-update.timer
+[Unit]
+Description=Daily update of Wolf and its Minecraft app image
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

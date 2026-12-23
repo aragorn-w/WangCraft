@@ -421,6 +421,51 @@ if [ "$rc,$after_kill,$rc1,$after_stuck,$rc2" = 137,0,1,0,0 ] && [ ! -e "$T/regi
     ok "killed supervisor: the reservation outlives it and a failed cleanup, and goes with a verified one"
 else bad "killed supervisor" "rc=$rc,$after_kill,$rc1,$after_stuck,$rc2 steps=[$(steps)] out=$out $out2 $(cat "$T/out")"; fi
 
+# 12e. While update.py tries a new version, a start waits for it to end; any
+#      other supervisor stops it at once (test 2).
+setup
+mkdir -p "$T/data/update-trial" "$T/home/.local/state/wolf"
+( flock 3; sleep 2; rmdir "$T/data/update-trial" ) 3>>"$T/home/.local/state/wolf/supervisor.lock" &
+holder=$!
+sleep 0.3
+out=$(run_up FAKE_DOCKER_DOWN=1 2>&1); rc=$?
+wait "$holder"
+if [ "$rc" = 1 ] && [[ $out == *"an update is being tested"*"not reachable"* ]]; then
+    ok "a start during an update's trial waits for it"
+else bad "start during a trial" "rc=$rc out=$out"; fi
+
+# 12f. Which images a start uses: update.py's, by digest only; in a trial the
+#      ones it is given.
+wolf_ref=ghcr.io/games-on-whales/wolf@sha256:$(printf '%064d' 7)
+used() { sed -n 's/^images //p' "$T/used"; }
+image_setup() {
+    start_setup
+    rm -f "$T/used"
+    # The fake compose names the image it was given; the start ends after that.
+    sed -i 's/^compose)$/compose)\n    case " $* " in *" config "*) echo "images ${WOLF_IMAGE-unset} $WOLF_DATA ${WOLF_HTTP_PORT-usual}" >>"$FAKE\/used" ;; esac/' "$T/bin/docker"
+}
+image_setup
+out=$(run_start 2>&1); none=$(used)
+mkdir -p "$T/home/.local/state/wolf"
+echo "$wolf_ref" >"$T/home/.local/state/wolf/wolf-image"
+rm -f "$T/used"
+out=$(run_start WOLF_IMAGE=other 2>&1); pinned=$(used)
+if [ "$none" = " $T/data usual" ] && [ "$pinned" = "$wolf_ref $T/data usual" ]; then
+    ok "Wolf's image: compose.yaml's, or the one update.py chose"
+else bad "Wolf's image" "none=[$none] pinned=[$pinned] out=$out"; fi
+rm -f "$T/used"
+echo "ghcr.io/games-on-whales/wolf:stable" >"$T/home/.local/state/wolf/wolf-image"
+out=$(run_start 2>&1); rc=$?
+if [ "$rc" = 1 ] && [[ $out == *"by digest"* ]] && [ ! -e "$T/used" ]; then
+    ok "Wolf's image: one without a digest is refused"
+else bad "Wolf's image without a digest" "rc=$rc out=$out"; fi
+image_setup
+mkdir -p "$T/data/update-trial" "$T/home/.local/state/gpu-claims"
+echo "update.py's own claim" >"$T/home/.local/state/gpu-claims/wolf-update"
+out=$(run_start WOLF_TRIAL=1 WOLF_IMAGE="$wolf_ref" WOLF_APP_IMAGE=x:candidate WOLF_DATA="$T/data/update-trial" WOLF_HTTP_PORT=17989 2>&1)
+if [ "$(used)" = "$wolf_ref $T/data/update-trial 17989" ]; then ok "a trial uses the image, data and ports it is given"
+else bad "a trial's image" "used=[$(used)] out=$out"; fi
+
 # 13. A runtime volume left by a forced removal is removed and verified gone.
 setup
 echo wolf_runtime >"$T/vols"
@@ -431,7 +476,7 @@ else bad "leftover runtime volume" "rc=$rc out=$out"; fi
 
 # 14. wolf-check.py: the seed passes; each kind of departure fails.
 seed() { sed 's/@UUID@/00000000-0000-0000-0000-000000000000/' "$WOLF/config.seed.toml"; }
-check() { python3 -I "$WOLF/wolf-check.py" config "$1" "$T/data" >"$T/out" 2>&1; }
+check() { python3 -I "$WOLF/wolf-check.py" config "$1" "$T/data" wolf-prismlauncher:java25 >"$T/out" 2>&1; }
 setup
 seed >"$T/ok.toml"
 check "$T/ok.toml" && ok "wolf-check: seed config passes" || bad "wolf-check: seed config" "$(cat "$T/out")"
@@ -537,6 +582,9 @@ cases = {
     "iif-index-drop": doc(inp[:5] + [[m(meta("iif"), 7), D]] + inp[5:], fwd),
     "extra-input-chain": {"nftables": doc(inp, fwd)["nftables"] + [{"chain": {"name": "input2", "hook": "input", "policy": "drop"}}]},
     "named-set-drop": doc(inp[:5] + [[m(meta("iifname"), "@blocked"), D]] + inp[5:], fwd),
+    "good-tailnet-ssh": doc(inp[:7] + [[m(meta("iifname"), "tailscale0"), m(pay("tcp", "dport"), 1399), A]] + inp[7:], fwd),
+    "good-lan-trial-port": doc(inp[:7] + [[m(meta("iifname"), "lan0"), m(pay("tcp", "dport"), 17989), A]] + inp[7:], fwd),
+    "good-tailnet-all": doc(inp[:7] + [[m(meta("iifname"), "tailscale0"), A]] + inp[7:], fwd),
     "good-harmless-drop-first": doc([[m(pay("ip", "saddr"), pre("127.0.0.0", 8)), D], [m(pay("ip6", "saddr"), "::1"), D], [m({"ct": {"key": "state"}}, "invalid", "in"), D]] + inp, fwd),
 }
 for name, d in cases.items():
@@ -554,6 +602,15 @@ done
 if ! python3 -I "$WOLF/wolf-check.py" firewall "$T/fw-good.json" eth9 >"$T/out" 2>&1 && grep -q 'uplink' "$T/out"; then
     ok "wolf-check firewall: a drop that names another uplink is rejected"
 else bad "wolf-check firewall: wrong uplink" "$(cat "$T/out")"; fi
+
+# A trial of update.py must not be reachable even from the tailnet; wolf-up.sh
+# asks for that check in a trial only.
+trial_fw() { python3 -I "$WOLF/wolf-check.py" firewall "$T/fw-$1.json" wan0 trial >"$T/out" 2>&1; }
+if trial_fw good && trial_fw good-tailnet-ssh && ! trial_fw good-lan-trial-port \
+    && ! trial_fw good-tailnet-all && grep -q "a trial's ports" "$T/out" \
+    && grep -qF 'firewall /dev/stdin "$uplink" ${TRIAL:+trial}' "$WOLF/wolf-up.sh"; then
+    ok "wolf-check firewall: for a trial, a rule that opens its ports or lets the whole tailnet in is rejected"
+else bad "wolf-check firewall: trial" "$(cat "$T/out")"; fi
 
 # 18. The game image's start script (inline in prismlauncher.Dockerfile) sets
 #     Prism's default window size to the stream's, and never stops the launch.

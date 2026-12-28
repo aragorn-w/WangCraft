@@ -1200,11 +1200,11 @@ setup
 cut_off update
 run_update FAKE_RUNNING=false FAKE_ALERT=1
 expect "a message that does not get out: nothing arrives" 1 0
-check "a message that does not get out: kept once, with its day" [ "$(cut -f1 "$unsent")" = "$(date '+%Y-%m-%d')" ]
+check "a message that does not get out: kept once, with its day" [ "$(cut -f1 "$unsent")" = "$(TZ=$zone date '+%Y-%m-%d')" ]
 check "a message that does not get out: the stopped server counts as said" marked "update told"
 run_update FAKE_RUNNING=false
 expect "a kept message: sent by the next run, which has nothing more to say" 0 1 \
-    "weekly update: on $(date '+%Y-%m-%d') (this did not get out then): a run of it was cut off in the middle of an update, and the server does not run now."
+    "weekly update: on $(TZ=$zone date '+%Y-%m-%d') (this did not get out then): a run of it was cut off in the middle of an update, and the server does not run now."
 check "a kept message: gone once it is out" [ ! -e "$unsent" ]
 setup
 run_update FAKE_PULL=1
@@ -1221,7 +1221,7 @@ check "a second message that cannot be sent: both are kept" [ "$(wc -l <"$unsent
 run_update
 expect "two kept messages: both arrive, each with its day" 0 2 \
     "weekly update: on 2026-12-21 (this did not get out then): an old word." \
-    "weekly update: on $(date '+%Y-%m-%d') (this did not get out then): the new versions could not be downloaded"
+    "weekly update: on $(TZ=$zone date '+%Y-%m-%d') (this did not get out then): the new versions could not be downloaded"
 check "two kept messages: none is left" [ ! -e "$unsent" ]
 
 # 34k2b. Docker gives no answer right after the download: the image names are
@@ -1259,7 +1259,7 @@ expect "a side message that does not get out: a good run otherwise" 0 0
 check "a side message that does not get out: kept" [ "$(grep -c "no checked backup" "$unsent")" = 1 ]
 run_update
 expect "a kept side message: sent by the next run, with its day" 0 1 \
-    "weekly update: on $(date '+%Y-%m-%d') (this did not get out then): the world has had no checked backup for two days or more"
+    "weekly update: on $(TZ=$zone date '+%Y-%m-%d') (this did not get out then): the world has had no checked backup for two days or more"
 check "a kept side message: none is left" [ ! -e "$unsent" ]
 
 # 34l. The agent of a trial that was cut off cannot be put back: said, and the

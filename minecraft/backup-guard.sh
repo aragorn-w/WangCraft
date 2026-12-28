@@ -35,6 +35,10 @@
 #    the save-on it sends before taking it, nor its count prune after: only the
 #    container's own loop may run mc-backup, never a second run beside it;
 #    README.md, backups.)
+#    To keep tar clear of the server's own save, which comes every 5 minutes,
+#    also while saving is paused, the pre run waits for the next one if
+#    level.dat was last written 150 to 309 s ago (for about 160 s at most). It
+#    is a better moment, not a guarantee: the rules above judge the capture.
 # 2. Validation. Every archive not yet validated must read in full, pass
 #    `zstd -t` (the whole compressed stream, checksum included), list in full
 #    with `zstd -dc | tar -tvRf -` (numeric owners, every space in a name
@@ -441,6 +445,27 @@ if [[ $mode == post ]]; then
     # failure (du, df, ...) cannot leave it behind for the next pre run to
     # mistake this capture for an unconfirmed one.
     rm -f -- "$state" || die "could not remove $state"
+fi
+
+# Pre run: the server saves every 6000 ticks (5 minutes, or longer when it
+# lags) from the moment it is ready, also while saving is paused for a backup:
+# it replaces world/level.dat and rewrites some small files of saved data. tar,
+# reading across that, can exit 1, which costs the capture (the header, 1). So
+# try to start in the first half of those 5 minutes, which leaves 150 s;
+# later than that, wait until level.dat is a new one, or until the save is 10 s
+# overdue. This only picks a better moment: the capture is judged as always,
+# and goes ahead without a wait if the times cannot be read.
+# (A save by hand shortly before hides when the next one is due.) It comes
+# before the space step, so that step sees what the save wrote.
+if [[ $mode == pre ]] && level=$(stat -c '%i %Y' -- "$src/world/level.dat" 2>/dev/null) && now_s=$(date +%s); then
+    left=$((310 - (now_s - ${level#* })))
+    if ((left > 0 && left <= 160)); then
+        log "the server's next save is due soon; waiting up to $left s for it to pass before the capture" || :
+        while ((left > 0)) && [[ "$(stat -c '%i %Y' -- "$src/world/level.dat" 2>/dev/null)" == "$level" ]]; do
+            sleep 1 || break
+            left=$((left - 1))
+        done
+    fi
 fi
 
 # 3. space

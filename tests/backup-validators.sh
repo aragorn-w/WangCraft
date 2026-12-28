@@ -191,5 +191,85 @@ else
     echo "FAIL pre-backup-check: got '$got' (want '0 1 1 gone')"; ((fail++))
 fi
 
+# The guard's first run waits for a save that is due soon. Time is a stand-in:
+# "date +%s" gives the number in a file, and each sleep adds its seconds to it;
+# the sleep numbered SAVE_AT also puts a new level.dat in place, as the
+# server's save does; with SAVE_AT "back" the first sleep sets the clock back an
+# hour. (Any other call of date is the real one.)
+mkdir "$tmp/clock" || exit 1
+cat >"$tmp/clock/date" <<EOF || exit 1
+#!/bin/bash
+if [[ "\$*" == +%s ]]; then cat "\$RUN/now"; else exec "$(command -v date)" "\$@"; fi
+EOF
+cat >"$tmp/clock/sleep" <<'EOF' || exit 1
+#!/bin/bash
+echo "$*" >>"$RUN/slept"
+[[ $SAVE_AT != fails ]] || exit 1
+now=$(($(cat "$RUN/now") + $1))
+[[ $SAVE_AT != back || $(wc -l <"$RUN/slept") != 1 ]] || now=$((now - 3600))
+echo "$now" >"$RUN/now"
+if [[ $(wc -l <"$RUN/slept") == "$SAVE_AT" ]]; then
+    echo new >"$RUN/level.new" && touch -d "@$now" "$RUN/level.new" && mv "$RUN/level.new" "$RUN/data/world/level.dat"
+fi
+EOF
+chmod +x "$tmp/clock/date" "$tmp/clock/sleep" || exit 1
+sed "s|/tmp/backup-guard.pre-ran|$tmp/pre-ran|" "$here/minecraft/backup-guard.sh" >"$tmp/guard" || exit 1
+# wait_case NAME AGE SAVE_AT SLEEPS [ARCHIVE-AGE [refused]]: level.dat was written AGE
+# seconds ago ("none": there is none). The first run must pass, record its
+# state and sleep SLEEPS times, one second each, saying so once if it sleeps
+# and nothing at all if not. With ARCHIVE-AGE there is an archive stamped that
+# many seconds ago: the first run refuses one of less than two hours, by the
+# time after the wait; "refused" expects that, with the archive still there and
+# neither a state nor a token left.
+wait_case() {
+    run_wait "$@" || { echo "FAIL wait $1: could not be set up"; ((fail++)); }
+}
+run_wait() {
+    local run=$tmp/wait-$1 now=1800000000 rc want got stamp
+    mkdir -p "$run/data/world" "$run/backups" && echo "$now" >"$run/now" && : >"$run/slept" || return 1
+    if [[ $2 != none ]]; then
+        echo old >"$run/data/world/level.dat" && touch -d "@$((now - $2))" "$run/data/world/level.dat" || return 1
+    fi
+    if [[ -n ${5:-} ]]; then
+        stamp=$(TZ=UTC date -d "@$((now - $5))" +%Y%m%d-%H%M%S) &&
+            tar -I zstd -cf "$run/backups/world-$stamp.tar.zst" -C "$run/data" . || return 1
+    fi
+    rm -f "$tmp/pre-ran"
+    env TZ=UTC DEST_DIR="$run/backups" SRC_DIR="$run/data" GUARD_HEADROOM_GIB=0 PATH="$tmp/clock:$PATH" \
+        RUN="$run" SAVE_AT="$3" timeout 60 bash "$tmp/guard" >"$run/log" 2>&1
+    rc=$?
+    want="0 $4 $4 $(($4 > 0)) $(($4 > 0)) state token"
+    [[ ${6:-} != refused ]] || want="1 $4 $4 $((($4 > 0) + 1)) $(($4 > 0)) archive refusal"
+    got="$rc $(wc -l <"$run/slept") $(grep -cx 1 "$run/slept") $(wc -l <"$run/log") $(grep -c 'waiting up to' "$run/log")"
+    [[ -e $run/backups/.capture-state ]] && got+=" state"
+    [[ -e $tmp/pre-ran ]] && got+=" token"
+    if [[ ${6:-} == refused ]]; then
+        [[ -f $run/backups/world-$stamp.tar.zst ]] && got+=" archive"
+        grep -q 'is stamped later than two hours ago' "$run/log" && got+=" refusal"
+    fi
+    if [[ $got == "$want" ]]; then
+        echo "ok   wait $1: slept $4 times"; ((pass++))
+    else
+        echo "FAIL wait $1: '$got' (want '$want': status, sleeps, of one second, lines, saying it waits, what is there)"; ((fail++))
+        tail -n 3 "$run/log" | sed 's/^/       /'
+    fi
+    return 0
+}
+wait_case just-saved 5 0 0
+wait_case first-half-ends 149 0 0
+wait_case second-half-starts 150 20 20
+wait_case longest-wait 150 0 160
+wait_case clock-set-back 150 back 160
+wait_case save-overdue 305 3 3
+wait_case no-save-comes 200 0 110
+wait_case last-second 309 0 1
+wait_case server-does-not-save 310 0 0
+wait_case from-the-future -500 0 0
+wait_case no-level none 0 0
+wait_case sleep-fails 200 fails 1
+wait_case name-check-after-the-wait 200 60 60 7150
+wait_case name-check-refuses 5 0 0 7150 refused
+wait_case name-check-refuses-clock-set-back 150 back 160 7210 refused
+
 echo "$pass passed, $fail failed"
 ((fail == 0))
